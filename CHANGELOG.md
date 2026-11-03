@@ -5,6 +5,17 @@ with the pre-1.0 caveat that the minor number carries breaking changes.
 
 [semver]: https://semver.org/spec/v2.0.0.html
 
+## 0.5.1 — unreleased
+
+### Added
+
+- **`callback.EmptySpaceMutation`.** Every epoch it archives the population
+  (positions and scores, each row once). With `probability` per epoch it asks
+  EmptySpaceSearch for `fraction * n_pop` points away from the archive and
+  pulled toward its good points, and puts them in place of the worst members;
+  the optimizer evaluates them. `log_dims` places parameters whose box spans
+  decades in log space; The archive keeps every point; ESS gets `anchors` of them by farthest-point sampling from the best.
+
 ## 0.4.0 — 2026-08-06
 
 Maintenance: the packaging metadata is now checked rather than hand-kept, the
