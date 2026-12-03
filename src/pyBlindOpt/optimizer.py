@@ -21,6 +21,7 @@ import joblib
 import numpy as np
 import tqdm
 
+import pyBlindOpt.callback as callback
 import pyBlindOpt.init as init
 import pyBlindOpt.utils as utils
 
@@ -149,22 +150,59 @@ class Optimizer(abc.ABC):
             pre_callback_pop = self.pop.copy()
             res = c(epoch, self.scores, self.pop)
 
-            if isinstance(res, (bool, np.bool_)) and res:
-                stop_signal = True
-                break
+            if isinstance(res, (bool, np.bool_)):
+                if res:
+                    stop_signal = True
+                    break
+                continue
+
+            if isinstance(res, callback.CallbackResult):
+                new_pop = res.population
+                accept = res.accept
+                full_batch = res.full_batch
+                cb_stop = res.stop
             elif isinstance(res, np.ndarray):
-                if res.shape != self.pop.shape:
+                new_pop = res
+                accept = "always"
+                full_batch = False
+                cb_stop = False
+            else:
+                continue
+
+            if new_pop is not None:
+                if new_pop.shape != self.pop.shape:
                     raise ValueError(
-                        f"Callback changed pop shape {self.pop.shape}->{res.shape}"
+                        f"Callback changed pop shape {self.pop.shape}->{new_pop.shape}"
                     )
 
-                self.pop = res
-                changed_mask = np.any(self.pop != pre_callback_pop, axis=1)
-
+                changed_mask = np.any(new_pop != pre_callback_pop, axis=1)
                 if np.any(changed_mask):
-                    population_changed = True
-                    self.pop[changed_mask] = self._check_bounds(self.pop[changed_mask])
-                    self.scores[changed_mask] = self.evaluate(self.pop[changed_mask])
+                    cand_pop = pre_callback_pop.copy()
+                    cand_pop[changed_mask] = self._check_bounds(new_pop[changed_mask])
+                    if full_batch:
+                        cand_scores = self.evaluate(cand_pop)[changed_mask]
+                    else:
+                        cand_scores = self.evaluate(cand_pop[changed_mask])
+
+                    if accept == "always":
+                        self.pop[changed_mask] = cand_pop[changed_mask]
+                        self.scores[changed_mask] = cand_scores
+                        population_changed = True
+                    else:
+                        changed_idx = np.flatnonzero(changed_mask)
+                        old_scores = self.scores[changed_idx]
+                        better = np.isfinite(cand_scores) & (
+                            ~np.isfinite(old_scores) | (cand_scores < old_scores)
+                        )
+                        if np.any(better):
+                            keep_idx = changed_idx[better]
+                            self.pop[keep_idx] = cand_pop[keep_idx]
+                            self.scores[keep_idx] = cand_scores[better]
+                            population_changed = True
+
+            if cb_stop:
+                stop_signal = True
+                break
 
         return stop_signal, population_changed
 

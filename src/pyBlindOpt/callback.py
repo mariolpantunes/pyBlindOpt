@@ -7,11 +7,150 @@ to modify behavior (e.g., Early Stopping).
 """
 
 
+import collections.abc
+import dataclasses
 import typing
 import warnings
 
 import ess  # type: ignore[reportMissingImports]
 import numpy as np
+
+#: Trigger callable deciding whether an action callback should fire at `epoch`.
+Trigger = collections.abc.Callable[[int, np.ndarray, np.ndarray], bool]
+
+
+@dataclasses.dataclass(frozen=True)
+class CallbackResult:
+    """Structured return value for optimizer callbacks.
+
+    Replaces the ad-hoc ``bool | np.ndarray | None`` return convention whenever a
+    callback needs to control *how* population edits are evaluated or accepted.
+
+    Attributes:
+        stop: If ``True``, abort the optimization loop after applying any edit.
+        population: Optional replacement population of shape ``(n_pop, D)``.
+        accept: ``'always'`` commits every changed row unconditionally;
+            ``'better'`` commits only rows whose evaluated score strictly
+            improves on the previous score (or replaces a non-finite score).
+        full_batch: If ``True``, evaluate the full ``n_pop`` population rather
+            than only the changed rows, preserving the strict ``n_pop`` batch
+            invariant for live neuro-evolution objectives.
+    """
+
+    stop: bool = False
+    population: np.ndarray | None = None
+    accept: typing.Literal["always", "better"] = "always"
+    full_batch: bool = False
+
+    def __post_init__(self) -> None:
+        if self.accept not in ("always", "better"):
+            raise ValueError(f"accept must be 'always' or 'better', got {self.accept!r}")
+
+
+class PeriodicTrigger:
+    """Fires every `interval` epochs starting at `warmup`."""
+
+    def __init__(self, interval: int = 10, *, warmup: int = 0) -> None:
+        if interval < 1:
+            raise ValueError(f"interval must be at least 1, got {interval}")
+        if warmup < 0:
+            raise ValueError(f"warmup must be at least 0, got {warmup}")
+        self.interval = int(interval)
+        self.warmup = int(warmup)
+
+    def __call__(self, epoch: int, fitness: np.ndarray, population: np.ndarray) -> bool:
+        del fitness, population
+        return epoch >= self.warmup and (epoch - self.warmup) % self.interval == 0
+
+
+class ProbabilisticTrigger:
+    """Fires independently with `probability` per epoch after `warmup` and `cooldown`."""
+
+    def __init__(
+        self,
+        probability: float = 0.1,
+        *,
+        warmup: int = 1,
+        cooldown: int = 0,
+        seed: int | np.random.Generator | None = None,
+    ) -> None:
+        if not 0.0 < probability <= 1.0:
+            raise ValueError(f"probability must be in (0, 1], got {probability}")
+        if warmup < 0:
+            raise ValueError(f"warmup must be at least 0, got {warmup}")
+        if cooldown < 0:
+            raise ValueError(f"cooldown must be at least 0, got {cooldown}")
+        self.probability = float(probability)
+        self.warmup = int(warmup)
+        self.cooldown = int(cooldown)
+        self.rng = np.random.default_rng(seed)
+        self._last_fired = -10**9
+
+    def __call__(self, epoch: int, fitness: np.ndarray, population: np.ndarray) -> bool:
+        del fitness, population
+        if epoch < self.warmup or epoch - self._last_fired < self.cooldown:
+            return False
+        if self.rng.random() < self.probability:
+            self._last_fired = epoch
+            return True
+        return False
+
+
+class StagnationTrigger:
+    """Fires when the best finite score stalls for `patience` consecutive epochs."""
+
+    def __init__(
+        self,
+        patience: int = 10,
+        *,
+        min_delta: float = 1e-6,
+        warmup: int = 1,
+        cooldown: int = 5,
+    ) -> None:
+        if patience < 1:
+            raise ValueError(f"patience must be at least 1, got {patience}")
+        if min_delta < 0.0:
+            raise ValueError(f"min_delta must be non-negative, got {min_delta}")
+        if warmup < 0:
+            raise ValueError(f"warmup must be at least 0, got {warmup}")
+        if cooldown < 0:
+            raise ValueError(f"cooldown must be at least 0, got {cooldown}")
+        self.patience = int(patience)
+        self.min_delta = float(min_delta)
+        self.warmup = int(warmup)
+        self.cooldown = int(cooldown)
+        self._best_score = np.inf
+        self.stagnation = 0
+        self._last_fired = -10**9
+
+    def __call__(self, epoch: int, fitness: np.ndarray, population: np.ndarray) -> bool:
+        del population
+        scores = np.asarray(fitness, dtype=float)
+        finite = np.isfinite(scores)
+        if finite.any():
+            current_best = float(np.min(scores[finite]))
+            tol = (
+                self.min_delta * max(1.0, abs(self._best_score))
+                if np.isfinite(self._best_score)
+                else 0.0
+            )
+            if current_best < self._best_score - tol:
+                self._best_score = current_best
+                self.stagnation = 0
+            else:
+                self.stagnation += 1
+        else:
+            self.stagnation += 1
+
+        if (
+            epoch >= self.warmup
+            and epoch - self._last_fired >= self.cooldown
+            and self.stagnation >= self.patience
+        ):
+            self._last_fired = epoch
+            self.stagnation = 0
+            return True
+        return False
 
 
 class EarlyStopping:
@@ -203,16 +342,15 @@ class EmptySpaceMutation:
         bounds: np.ndarray,
         *,
         fraction: float = 0.2,
-        trigger: typing.Literal["stagnation", "probabilistic"] = "stagnation",
-        patience: int = 10,
-        min_delta: float = 1e-6,
-        cooldown: int = 5,
-        probability: float = 0.1,
-        warmup: int = 1,
-        fitness_weight: float = 1.0,
+        trigger: Trigger | None = None,
+        scope: typing.Literal["global", "envelope", "adaptive"] = "adaptive",
+        envelope_pad: float = 0.5,
+        accept: typing.Literal["always", "better"] = "always",
+        full_batch: bool = False,
+        fitness_weight: float = 0.5,
         adaptive_weight: bool = True,
         anchors: int | None = None,
-        elite_ratio: float = 0.3,
+        elite_ratio: float = 0.5,
         log_dims: np.ndarray | None = None,
         p: float = 1.0,
         search_mode: str = "auto",
@@ -226,70 +364,55 @@ class EmptySpaceMutation:
             bounds (np.ndarray): The min/max bounds matrix, shape $(d, 2)$.
             fraction (float): Share of the population replaced per event, in
                 $(0, 1)$; at least one member, never the best.
-            trigger (str): ``'stagnation'`` (default, fires only when the best
-                score stalls for `patience` epochs, avoiding disruption to
-                converging optimizers such as JADE/SHADE) or
-                ``'probabilistic'`` (fires each epoch with `probability`).
-            patience (int): Stagnant epochs before firing in ``'stagnation'``
-                mode, at least 1.
-            min_delta (float): Minimum relative/absolute improvement in the
-                best score that resets the stagnation counter, at least 0.
-            cooldown (int): Minimum epochs between consecutive mutation
-                events, at least 0.
-            probability (float): Chance of a mutation event per epoch in
-                ``'probabilistic'`` mode, in $(0, 1]$.
-            warmup (int): Epochs before the first event; the archive needs
-                a few generations to describe the landscape.
+            trigger (Trigger | None): Composable trigger callable
+                ``(epoch, fitness, population) -> bool``. ``None`` (default)
+                uses ``StagnationTrigger(patience=10, cooldown=5, warmup=1)``.
+            scope (str): ESS placement domain: ``'global'``, ``'envelope'``,
+                or ``'adaptive'`` (default).
+            envelope_pad (float): Fractional padding added to each side of the
+                population bounding box in ``'envelope'`` / ``'adaptive'``
+                scope, non-negative. Default ``0.5``.
+            accept (str): Callback acceptance policy forwarded in
+                :class:`CallbackResult`: ``'always'`` or ``'better'``.
+            full_batch (bool): Forwarded in :class:`CallbackResult`; when
+                ``True``, `Optimizer` evaluates the full ``n_pop`` batch.
             fitness_weight (float): Weight of the ESS fitness terrain
                 (`ess.esa` ``fitness_weight``), at least 0; ``0.0`` disables
-                guidance and runs pure repulsion.
+                guidance and runs pure repulsion. Default ``0.5``.
             adaptive_weight (bool): When ``True``, damps `fitness_weight`
-                when normalized population spread collapses below 5% so a
-                tightly trapped population escapes its local optimum instead
-                of being pulled back into it.
+                when normalized population spread collapses below 5%.
             anchors (int | None): Maximum archived points handed to ESS per
                 event. ``None`` (default) auto-sizes to
-                ``max(64, min(256, 4 * d_free))`` for high-dimensional scaling.
-                The archive itself keeps every unique point.
+                ``max(64, min(256, 4 * d_free))``.
             elite_ratio (float): Fraction of anchors allocated to thinned
                 top-scoring points for fitness-field estimation, in $[0, 1)$.
-                The remainder covers the explored archive by toroidal $L^p$
-                farthest-point sampling.
-            log_dims (np.ndarray | None): Boolean mask of the dimensions to
-                place in log space, for positive parameters whose box spans
-                decades.
-            p (float): Exponent of the toroidal $L^p$ metric in $(0, 1]$,
-                used both by anchor sampling and by `ess.esa`.
+                Default ``0.5``.
+            log_dims (np.ndarray | None): Boolean mask of positive dimensions
+                placed in log space.
+            p (float): Exponent of the toroidal $L^p$ metric in $(0, 1]$.
             search_mode (str): ESS neighbour mode: ``'auto'``, ``'k_nn'`` or
                 ``'radius'``.
             radius (float | None): Normalized ESS interaction radius in
                 $(0, 1]$, or ``None`` to derive it.
             radius_target (int | None): Target neighbour count for a derived
                 radius.
-            k_cand (int): Candidates per placement, forwarded as ESS
-                ``init_pool``.
+            k_cand (int): Candidates per placement (`ess.esa` ``init_pool``).
             seed (int | np.random.Generator | None): Source of randomness.
 
         Raises:
             ValueError: If an argument is outside its valid range or a
                 `log_dims` dimension is not strictly positive.
         """
-        if trigger not in ("stagnation", "probabilistic"):
-            raise ValueError(
-                f"trigger must be 'stagnation' or 'probabilistic', got {trigger!r}"
-            )
-        if not 0.0 < probability <= 1.0:
-            raise ValueError(f"probability must be in (0, 1], got {probability}")
         if not 0.0 < fraction < 1.0:
             raise ValueError(f"fraction must be in (0, 1), got {fraction}")
-        if patience < 1:
-            raise ValueError(f"patience must be at least 1, got {patience}")
-        if min_delta < 0.0:
-            raise ValueError(f"min_delta must be non-negative, got {min_delta}")
-        if cooldown < 0:
-            raise ValueError(f"cooldown must be at least 0, got {cooldown}")
-        if warmup < 0:
-            raise ValueError(f"warmup must be at least 0, got {warmup}")
+        if scope not in ("global", "envelope", "adaptive"):
+            raise ValueError(
+                f"scope must be 'global', 'envelope' or 'adaptive', got {scope!r}"
+            )
+        if envelope_pad < 0.0:
+            raise ValueError(f"envelope_pad must be non-negative, got {envelope_pad}")
+        if accept not in ("always", "better"):
+            raise ValueError(f"accept must be 'always' or 'better', got {accept!r}")
         if fitness_weight < 0.0:
             raise ValueError(
                 f"fitness_weight must be non-negative, got {fitness_weight}"
@@ -305,12 +428,11 @@ class EmptySpaceMutation:
 
         self.bounds = np.array(bounds, dtype=float)
         self.fraction = float(fraction)
-        self.trigger = trigger
-        self.patience = int(patience)
-        self.min_delta = float(min_delta)
-        self.cooldown = int(cooldown)
-        self.probability = float(probability)
-        self.warmup = int(warmup)
+        self.trigger: Trigger = StagnationTrigger() if trigger is None else trigger
+        self.scope = scope
+        self.envelope_pad = float(envelope_pad)
+        self.accept: typing.Literal["always", "better"] = accept
+        self.full_batch = bool(full_batch)
         self.fitness_weight = float(fitness_weight)
         self.adaptive_weight = bool(adaptive_weight)
         self.anchors = anchors
@@ -349,10 +471,6 @@ class EmptySpaceMutation:
         self._buf_f = np.empty(self._cap, dtype=float)
         self._seen: set[bytes] = set()
 
-        # Generic optimization-trajectory state.
-        self._best_score = np.inf
-        self.stagnation = 0
-        self._last_event_epoch = -10**9
         self.pop_spread = 1.0
         self.events = 0
         self.replaced = 0
@@ -412,23 +530,13 @@ class EmptySpaceMutation:
         self._buf_f[self._size : end] = scores[rows]
         self._size = end
 
-    def _update_trajectory(self, population: np.ndarray, scores: np.ndarray) -> None:
-        """Updates generic progress (stagnation) and normalized spread signals."""
-        finite = np.isfinite(scores)
-        if finite.any():
-            current_best = float(np.min(scores[finite]))
-            tol = self.min_delta * max(1.0, abs(self._best_score)) if np.isfinite(self._best_score) else 0.0
-            if current_best < self._best_score - tol:
-                self._best_score = current_best
-                self.stagnation = 0
-            else:
-                self.stagnation += 1
-        else:
-            self.stagnation += 1
-
+    def _update_spread(self, population: np.ndarray) -> None:
+        """Updates normalized population spread in free search coordinates."""
         if self._n_free > 0 and population.shape[0] > 1:
             pos_free = self._to_search(population)[:, self.free]
-            self.pop_spread = float(np.mean(np.std(pos_free, axis=0) / self._free_width))
+            self.pop_spread = float(
+                np.mean(np.std(pos_free, axis=0) / self._free_width)
+            )
         else:
             self.pop_spread = 0.0
 
@@ -447,28 +555,22 @@ class EmptySpaceMutation:
         auto = max(64, min(256, 4 * max(1, self._n_free)))
         return min(n, auto)
 
-    def _sample_anchors(self, scores: np.ndarray) -> np.ndarray:
-        """Stratified hybrid anchor sampler for high-dimensional ESS.
-
-        Balances two competing goals when the archive grows large:
-        1. **Fitness-field anchors** (`elite_ratio` of the budget): thinned
-           by toroidal $L^p$ farthest-point sampling inside the top-ranked
-           pool starting at the global best. Keeps well-spaced support across
-           promising regions so ESS's `InverseDistance` terrain retains high
-           leave-one-out `trust`, without packing converged duplicates.
-        2. **Coverage / repulsion anchors** (the remainder): toroidal $L^p$
-           farthest-point sampling over the rest of the archive (subsampled
-           to at most $4m$ candidates when $N \\gg m$ so cost stays $O(m^2 D)$).
-           Prevents over-saturating converged zones with repulsion while
-           preserving global coverage.
-        """
+    def _sample_anchors(
+        self,
+        scores: np.ndarray,
+        points: np.ndarray | None = None,
+        box: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Stratified hybrid anchor sampler for high-dimensional ESS."""
+        ax = self.archive_x if points is None else points
+        sb = self._free_bounds if box is None else box
+        width = sb[:, 1] - sb[:, 0]
         n = scores.size
         m = self._anchor_budget(n)
         if n <= m:
             return np.arange(n)
 
-        ax = self.archive_x
-        unit = np.mod((ax - self._free_bounds[:, 0]) / self._free_width, 1.0)
+        unit = np.mod((ax - sb[:, 0]) / width, 1.0)
         chosen = np.empty(m, dtype=int)
 
         # Stage 1: thinned elite anchors for fitness-field estimation.
@@ -516,35 +618,57 @@ class EmptySpaceMutation:
         # ramp guidance down so ESS can escape rather than hugging the trap.
         return self.fitness_weight * min(1.0, self.pop_spread / 0.05)
 
-    def _should_trigger(self, epoch: int) -> bool:
-        """Decides whether to fire a mutation event at `epoch`."""
-        if epoch < self.warmup:
-            return False
-        if epoch - self._last_event_epoch < self.cooldown:
-            return False
-        if self.trigger == "stagnation":
-            return self.stagnation >= self.patience
-        return bool(self.rng.random() < self.probability)
+    def _active_box(self, population: np.ndarray) -> np.ndarray:
+        """Returns the search-space box (free dims) for ESS placement."""
+        use_envelope = self.scope == "envelope" or (
+            self.scope == "adaptive" and self.pop_spread >= 0.05
+        )
+        if not use_envelope:
+            return self._free_bounds
+        pos_free = self._to_search(population)[:, self.free]
+        lo = np.min(pos_free, axis=0)
+        hi = np.max(pos_free, axis=0)
+        span = np.maximum(hi - lo, 1e-6 * self._free_width)
+        pad = self.envelope_pad * span
+        box_lo = np.maximum(self._free_bounds[:, 0], lo - pad)
+        box_hi = np.minimum(self._free_bounds[:, 1], hi + pad)
+        narrow = (box_hi - box_lo) <= 1e-12 * self._free_width
+        if np.any(narrow):
+            box_lo = np.where(narrow, self._free_bounds[:, 0], box_lo)
+            box_hi = np.where(narrow, self._free_bounds[:, 1], box_hi)
+        return np.column_stack((box_lo, box_hi))
 
-    def _candidates(self, population: np.ndarray, n_new: int) -> np.ndarray:
+    def _candidates(
+        self, population: np.ndarray, scores: np.ndarray, n_new: int
+    ) -> np.ndarray:
         """Asks ESS for `n_new` points away from the archive, guided by its terrain."""
+        box = self._active_box(population)
+        ax = self.archive_x
         af = self.archive_f
+        if box is not self._free_bounds:
+            inside = np.all((ax >= box[:, 0]) & (ax <= box[:, 1]), axis=1)
+            if int(np.sum(inside)) >= 2:
+                ax = ax[inside]
+                af = af[inside]
+            else:
+                ax = self._to_search(population)[:, self.free]
+                af = scores
+
         finite = np.isfinite(af)
         if not finite.any():
             clean = np.zeros_like(af)
             has_fitness = False
         else:
             worst = float(af[finite].max())
-            # A failed evaluation takes the worst finite score: ranks reach ESS.
             clean = np.where(finite, af, worst)
             has_fitness = True
 
-        keep = self._sample_anchors(clean)
+        keep = self._sample_anchors(clean, points=ax, box=box)
         eff_weight = self._effective_fitness_weight()
         stats: dict = {}
         placed = ess.esa(
-            self.archive_x[keep],
-            self._free_bounds,
+            ax[keep],
+            box,
             fitness=clean[keep] if has_fitness else None,
             n=n_new,
             p=self.p,
@@ -567,19 +691,18 @@ class EmptySpaceMutation:
 
     def __call__(
         self, epoch: int, fitness: np.ndarray, population: np.ndarray
-    ) -> np.ndarray | None:
+    ) -> CallbackResult | None:
         """
-        Archives the population and, at an event, replaces its worst members.
+        Archives the population and, when `trigger` fires, replaces its worst members.
 
         Returns:
-            np.ndarray | None: The edited population at an event, else `None`.
-            The optimizer evaluates the replaced members.
+            CallbackResult | None: Structured edit at an event, else ``None``.
         """
         scores = np.asarray(fitness, dtype=float)
         self._archive(population, scores)
-        self._update_trajectory(population, scores)
+        self._update_spread(population)
 
-        if not self._should_trigger(epoch):
+        if not self.trigger(epoch, scores, population):
             return None
         if self._n_free == 0:
             return None
@@ -592,9 +715,11 @@ class EmptySpaceMutation:
         member = np.where(np.isfinite(scores), scores, np.inf)
         worst = np.argsort(-member, kind="stable")[:n_new]
         edited = population.copy()
-        edited[worst] = self._candidates(population, n_new)
+        edited[worst] = self._candidates(population, scores, n_new)
         self.events += 1
         self.replaced += n_new
-        self._last_event_epoch = epoch
-        self.stagnation = 0
-        return edited
+        return CallbackResult(
+            population=edited,
+            accept=self.accept,
+            full_batch=self.full_batch,
+        )

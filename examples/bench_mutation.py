@@ -21,7 +21,7 @@ import os
 import numpy as np
 
 from pyBlindOpt import de, functions
-from pyBlindOpt.callback import EmptySpaceMutation
+from pyBlindOpt.callback import EmptySpaceMutation, ProbabilisticTrigger
 
 FUNCTIONS = ["sphere", "rastrigin", "ackley", "rosenbrock", "griewank", "styblinski_tang", "levy", "zakharov",
              "dixon_price", "schwefel", "lunacek_bi_rastrigin"]
@@ -48,8 +48,7 @@ def run(task: tuple[str, int, int, float]) -> dict:
         cbs = [
             EmptySpaceMutation(
                 bounds,
-                trigger="probabilistic",
-                probability=prob,
+                trigger=ProbabilisticTrigger(probability=prob, seed=seed + 1000),
                 seed=seed + 1000,
             )
         ]

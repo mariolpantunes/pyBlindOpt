@@ -83,23 +83,52 @@ oblesa(
 
 ---
 
-## 3. `pyBlindOpt.callback.EmptySpaceMutation` API Specification
+## 3. Callback API Specification (`pyBlindOpt.callback` & `Optimizer`)
+
+### 3.1 Callback Callable & `CallbackResult`
+```python
+Trigger = Callable[[int, np.ndarray, np.ndarray], bool]
+Callback = Callable[[int, np.ndarray, np.ndarray], bool | np.ndarray | CallbackResult | None]
+
+@dataclass(frozen=True)
+class CallbackResult:
+    stop: bool = False
+    population: np.ndarray | None = None
+    accept: Literal["always", "better"] = "always"
+    full_batch: bool = False
+```
+
+- `None` / `False`: no-op; `True`: abort loop.
+- `np.ndarray`: legacy shorthand for `CallbackResult(population=arr, accept="always", full_batch=False)`.
+- `accept="better"`: `Optimizer._process_callbacks` commits only changed rows whose evaluated
+  score strictly improves on the previous score (or replaces a non-finite score), preventing
+  poor probes from poisoning difference-vector optimizers (JADE/SHADE) at zero extra evals.
+- `full_batch=True`: `Optimizer._process_callbacks` evaluates the full `n_pop` population
+  instead of `self.pop[changed_mask]`, preserving the strict `n_pop` batch invariant for
+  live neuro-evolution objectives.
+
+### 3.2 Composable Triggers
+- `PeriodicTrigger(interval=10, *, warmup=0)`
+- `ProbabilisticTrigger(probability=0.1, *, warmup=1, cooldown=0, seed=None)`
+- `StagnationTrigger(patience=10, *, min_delta=1e-6, warmup=1, cooldown=5)`
+- Any user/algorithm heuristic callable `(epoch, fitness, population) -> bool` is accepted.
+
+### 3.3 `pyBlindOpt.callback.EmptySpaceMutation`
 
 ```python
 EmptySpaceMutation(
     bounds: np.ndarray,
     *,
     fraction: float = 0.2,
-    trigger: Literal["stagnation", "probabilistic"] = "stagnation",
-    patience: int = 10,
-    min_delta: float = 1e-6,
-    cooldown: int = 5,
-    probability: float = 0.1,
-    warmup: int = 1,
-    fitness_weight: float = 1.0,
+    trigger: Trigger | None = None,
+    scope: Literal["global", "envelope", "adaptive"] = "adaptive",
+    envelope_pad: float = 0.5,
+    accept: Literal["always", "better"] = "always",
+    full_batch: bool = False,
+    fitness_weight: float = 0.5,
     adaptive_weight: bool = True,
     anchors: int | None = None,
-    elite_ratio: float = 0.3,
+    elite_ratio: float = 0.5,
     log_dims: np.ndarray | None = None,
     p: float = 1.0,
     search_mode: str = "auto",
@@ -110,34 +139,15 @@ EmptySpaceMutation(
 )
 ```
 
-### Contract & Behaviour
-- **Callback signature:** `__call__(epoch, fitness, population) -> np.ndarray | None`.
-  Returns `None` when inactive, or a copied population with the `m = min(max(1, round(fraction * n_pop)), n_pop - 1)`
-  worst members replaced (non-finite scores sort worst and are replaced first; best member is never replaced).
-- **Amortized Archive:** Stores every unique evaluated row in an $O(1)$-amortized doubling
-  buffer (`archive_x`, `archive_f`), deduplicated by row bytes, in free search coordinates
-  (fixed dimensions where `lo == hi` are stripped before ESS and restored afterwards;
-  `log_dims` are transformed via `log`/`exp`).
-- **Stratified High-Dimensional Anchor Sampler (`_sample_anchors`):**
-  - Effective anchor budget $m = \text{anchors}$ if set, else $\min(N, \max(64, \min(256, 4 D_{\text{free}})))$.
-  - **Stage 1 (Fitness-field anchors, `elite_ratio` of $m$):** Starts at `argmin(scores)`
-    and runs toroidal $L^p$ farthest-point thinning inside the top-ranked fitness pool
-    (`argpartition`), preserving well-spaced support for ESS's `InverseDistance` terrain
-    without packing converged duplicates.
-  - **Stage 2 (Coverage / repulsion anchors, remainder of $m$):** Toroidal $L^p$
-    farthest-point sampling over the rest of the archive (capped at `max(1024, 8 * m)`
-    candidates when $N$ is large so cost stays bounded), preventing converged clusters
-    from over-saturating repulsion.
-- **Generic Optimization-Trajectory Awareness:**
-  - Tracks `stagnation` (epochs without best-score improvement beyond `min_delta * max(1, |best|)`)
-    and `pop_spread` (mean normalized per-dimension standard deviation in search space).
-  - `trigger='stagnation'` (default) fires only when `stagnation >= patience` and `cooldown`
-    epochs have elapsed since the last event — avoiding disruption to converging optimizers
-    such as JADE/SHADE. `trigger='probabilistic'` fires with `probability` per epoch.
-  - `adaptive_weight=True` scales `fitness_weight` by `min(1.0, pop_spread / 0.05)` so a
-    tightly collapsed population escapes its local trap instead of being pulled back into it.
-- **Telemetry:** Exposes `events`, `replaced`, `stagnation`, `pop_spread`, and `last_stats`
-  (ESS 0.8.2 `stats` dictionary: `field_trust`, `k_att`, `epochs_total`, timing buckets).
+- **Decoupled Trigger:** Defaults to `StagnationTrigger(patience=10, min_delta=1e-6, warmup=1, cooldown=5)`.
+- **Placement Scope (`scope`):**
+  - `'global'`: full domain `bounds`.
+  - `'envelope'`: expanded bounding box (`envelope_pad * span`) around the current population
+    in free search coordinates, keeping probes compatible with contracting optimizers (JADE/SHADE).
+  - `'adaptive'` (default): uses `'envelope'` while `pop_spread >= 0.05`, switching to `'global'`
+    when the swarm collapses into a tight local trap.
+- **Amortized Archive & Stratified Anchor Sampler:** Same $O(1)$-amortized doubling buffer and
+  two-stage hybrid anchor sampler (`elite_ratio=0.5` thinned elites + toroidal $L^p$ FPS coverage).
 
 ---
 
