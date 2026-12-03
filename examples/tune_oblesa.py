@@ -121,7 +121,7 @@ def objective(trial: optuna.Trial, n_seeds: int):
         "opp_ess": trial.suggest_categorical("opp_ess", [False, True]),
         # No `force` axis: ESS is the engine. What the tuner varies is how hard
         # the probes are pulled toward predicted-good regions, below.
-        # ESS refuses `weight * F_att(0) >= F_rep(0)`, which caps this at 2.5.
+        # ESS's `fitness_weight`: 0 is pure repulsion.
         "force_weight": trial.suggest_float("force_weight", 0.0, 2.0, step=0.25),
         "selection": trial.suggest_categorical(
             "selection", ["best", "prob", "maximin"]),

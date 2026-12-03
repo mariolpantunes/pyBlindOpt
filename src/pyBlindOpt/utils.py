@@ -9,6 +9,7 @@ required by various optimization algorithms.
 
 import abc
 import functools
+import importlib
 import inspect
 import logging
 import math
@@ -791,10 +792,12 @@ def compute_objective(
         # that plain pickle refuses, so that is what decides -- testing with
         # `pickle` instead would push perfectly good closures onto threads
         # and silently lose the GIL-free execution they were asking for.
+        # joblib 1.6 depends on the cloudpickle package; earlier releases
+        # carry their own copy under joblib.externals.
         try:
-            from joblib.externals import cloudpickle as _serializer
+            _serializer = importlib.import_module("cloudpickle")
         except ImportError:                              # pragma: no cover
-            import pickle as _serializer
+            _serializer = importlib.import_module("joblib.externals.cloudpickle")
         try:
             _serializer.dumps(function)
             backend = "loky"

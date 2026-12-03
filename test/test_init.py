@@ -174,8 +174,8 @@ class TestInit(unittest.TestCase):
         self.assertEqual(seen["lam"], 3.5)
         self.assertEqual(len(seen["scores"]), 10)
 
-    def test_oblesa_forwards_idw_knobs(self):
-        """`k_att` and `att_power` must reach an engine that declares them."""
+    def test_force_weight_and_p_reach_the_engine(self):
+        """ESS's names for them: `fitness_weight` and `p`."""
         bounds = np.asarray([[-5, 5], [-5, 5]])
         seen = {}
 
@@ -184,61 +184,39 @@ class TestInit(unittest.TestCase):
             return np.zeros((n, bounds.shape[0]))
 
         engine.accepts = frozenset(  # type: ignore[reportFunctionMemberAccess]
-            {"k_att", "att_power"})
+            {"fitness_weight", "p"})
         init.oblesa(functions.sphere, bounds, n_pop=5, seed=1, engine=engine,
-                    k_att=17, att_power=3.5, rounds=1)
+                    force_weight=3.5, p=0.5, rounds=1)
 
-        self.assertEqual(seen, {"k_att": 17, "att_power": 3.5})
+        self.assertEqual(seen, {"fitness_weight": 3.5, "p": 0.5})
 
-    def test_idw_knobs_change_the_population(self):
-        """A knob that never changes an output is a knob nobody can use.
-
-        The estimator is the whole of the attraction model now that the model
-        itself is pinned, so if neither of these moves the result they are
-        being swallowed somewhere between here and `ess.esa`.
-        """
+    def test_each_ess_knob_changes_the_population(self):
+        """A knob that never changes an output is a knob nobody can use."""
         bounds = np.asarray([[-5.0, 5.0]] * 4)
-        base = init.oblesa(functions.sphere, bounds, n_pop=12, seed=3,
-                           force_weight=2.0, rounds=1)
-        wide = init.oblesa(functions.sphere, bounds, n_pop=12, seed=3,
-                           force_weight=2.0, rounds=1, k_att=2)
-        steep = init.oblesa(functions.sphere, bounds, n_pop=12, seed=3,
-                            force_weight=2.0, rounds=1, att_power=6.0)
 
-        self.assertFalse(np.array_equal(base, wide),
-                         "k_att did not reach the estimator")
-        self.assertFalse(np.array_equal(base, steep),
-                         "att_power did not reach the estimator")
+        def run(**kw):
+            return init.oblesa(functions.sphere, bounds, n_pop=12, seed=3,
+                               rounds=1, **kw)
 
-    def test_idw_knob_defaults_are_ess_defaults(self):
-        """Passing the defaults explicitly must change nothing at all."""
-        bounds = np.asarray([[-5.0, 5.0]] * 4)
-        implicit = init.oblesa(functions.sphere, bounds, n_pop=12, seed=3,
-                               force_weight=2.0, rounds=1)
-        explicit = init.oblesa(functions.sphere, bounds, n_pop=12, seed=3,
-                               force_weight=2.0, rounds=1,
-                               k_att=8, att_power=2.0)
+        base = run()
+        for kw in ({"force_weight": 0.0}, {"p": 0.5}):
+            with self.subTest(**kw):
+                self.assertFalse(np.array_equal(base, run(**kw)),
+                                 f"{kw} did not reach ESS")
 
-        np.testing.assert_array_equal(implicit, explicit)
+    def test_non_finite_scores_are_accepted(self):
+        """A penalised evaluation must not stop the initialization."""
+        bounds = np.asarray([[-5.0, 5.0]] * 3)
 
-    def test_idw_knobs_are_inert_without_attraction(self):
-        """With the field off there is nothing to estimate, so nothing moves.
+        def penalised(x):
+            return np.inf if x[0] > 0 else float(np.sum(x * x))
 
-        `force_weight=0` is pure novelty: the attractiveness estimate is never
-        consulted, so both knobs must be dead there. If one of them still
-        bites, it is reaching something other than the attraction field.
-        """
-        bounds = np.asarray([[-5.0, 5.0]] * 4)
-        a = init.oblesa(functions.sphere, bounds, n_pop=12, seed=5,
-                        force_weight=0.0, rounds=1)
-        b = init.oblesa(functions.sphere, bounds, n_pop=12, seed=5,
-                        force_weight=0.0, rounds=1, k_att=2, att_power=6.0)
-
-        np.testing.assert_array_equal(a, b)
+        pop = init.oblesa(penalised, bounds, n_pop=8, seed=1)
+        self.assertTrue(utils.assert_bounds(pop, bounds))
 
     # --- search mode ---
     def test_oblesa_forwards_the_search_knobs(self):
-        """All four must reach an engine that declares them."""
+        """All three must reach an engine that declares them."""
         bounds = np.asarray([[-5, 5], [-5, 5]])
         seen = {}
 
@@ -247,14 +225,12 @@ class TestInit(unittest.TestCase):
             return np.zeros((n, bounds.shape[0]))
 
         engine.accepts = frozenset(  # type: ignore[reportFunctionMemberAccess]
-            {"search_mode", "radius", "att_search_mode", "att_radius"})
+            {"search_mode", "radius", "radius_target"})
         init.oblesa(functions.sphere, bounds, n_pop=5, seed=1, engine=engine,
-                    search_mode="radius", radius=0.4,
-                    att_search_mode="radius", att_radius=0.3, rounds=1)
+                    search_mode="radius", radius=0.4, radius_target=3, rounds=1)
 
         self.assertEqual(seen, {"search_mode": "radius", "radius": 0.4,
-                                "att_search_mode": "radius",
-                                "att_radius": 0.3})
+                                "radius_target": 3})
 
     def test_an_engine_that_declares_nothing_receives_nothing(self):
         """The capability protocol, on the arm that most needs it: an engine
@@ -268,27 +244,18 @@ class TestInit(unittest.TestCase):
 
         engine.accepts = frozenset()  # type: ignore[reportFunctionMemberAccess]
         init.oblesa(functions.sphere, bounds, n_pop=5, seed=1, engine=engine,
-                    search_mode="radius", att_search_mode="radius", rounds=1)
+                    search_mode="radius", rounds=1)
 
         self.assertEqual(seen, {})
 
-    def test_each_search_mode_changes_the_population(self):
-        """The 2x2 the sweep measures, asserted to be four arms rather than
-        one: repulsion and attraction must move the result independently, or
-        there is nothing to compare."""
+    def test_search_mode_changes_the_population(self):
         bounds = np.asarray([[-5.0, 5.0]] * 6)
 
-        def run(**kw):
+        def run(mode):
             return init.oblesa(functions.sphere, bounds, n_pop=12, seed=3,
-                               force_weight=2.0, rounds=1, **kw)
+                               rounds=1, search_mode=mode)
 
-        base = run()
-        for kw in ({"search_mode": "radius"},
-                   {"att_search_mode": "radius"},
-                   {"search_mode": "radius", "att_search_mode": "radius"}):
-            with self.subTest(**kw):
-                self.assertFalse(np.array_equal(base, run(**kw)),
-                                 f"{kw} did not reach ESS")
+        self.assertFalse(np.array_equal(run("k_nn"), run("radius")))
 
     def test_zero_radius_is_the_default_radius(self):
         """Zero means 'derive it', so passing it explicitly must be inert --
@@ -513,6 +480,7 @@ class TestInit(unittest.TestCase):
             population=initial_pop,
             opp="standard",
             selection="best",
+            diversity_weight=0.0,  # greedy: fitness only, no crowding blend
             seed=42,
             rounds=1,
         )

@@ -21,6 +21,8 @@ import os
 import sys
 import unittest
 
+import numpy as np
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -65,3 +67,38 @@ class TestSweepArmsSerialize(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSweepArmsAreAdmissible(unittest.TestCase):
+    """Every arm either runs or says why it cannot: a grid with a knob the
+    engine refuses fails on the cluster, after the nodes are allocated."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import bench_init_oblesa  # type: ignore[reportMissingImports]
+        except ImportError as exc:            # pragma: no cover
+            raise unittest.SkipTest(f"benchmark not importable: {exc}") from exc
+        cls.bench = bench_init_oblesa
+
+    def _run(self, arm):
+        bounds = np.tile([-5.0, 5.0], (2, 1))
+        return self.bench.initial_population(
+            arm, lambda x: np.linalg.norm(np.atleast_2d(x), axis=1), bounds, 8,
+            np.random.default_rng(0))
+
+    def test_every_force_weight_is_accepted(self):
+        by_weight = {}
+        for arm, kw in self.bench.OBLESA_KNOBS.items():
+            if (not set(kw) & self.bench.RETIRED_KNOBS
+                    and kw.get("_att_model") in (None, "idw")):
+                by_weight.setdefault(kw.get("force_weight"), arm)
+        for weight, arm in by_weight.items():
+            with self.subTest(force_weight=weight, arm=arm):
+                self.assertEqual(self._run(arm).shape, (8, 2))
+
+    def test_an_arm_with_a_retired_knob_refuses_to_run(self):
+        arm = next(a for a, kw in self.bench.OBLESA_KNOBS.items()
+                   if set(kw) & self.bench.RETIRED_KNOBS)
+        with self.assertRaisesRegex(ValueError, "no longer accepts"):
+            self._run(arm)
