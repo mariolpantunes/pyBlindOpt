@@ -302,7 +302,8 @@ population = pyBlindOpt.init.oblesa(
     objective, bounds,
     n_pop=30,
     opp="quasi",             # stochastic opposition, between centre and reflection
-    force_weight=0.5,        # attraction strength, in the backend's units
+    force_weight=1.0,        # weight of the fitness terrain (ESS `fitness_weight`); 0 = novelty only
+    p=1.0,                   # exponent of the toroidal L^p metric, at most 1
     selection="best",        # greedy over fitness blended with crowding
     diversity_weight=0.25,
     seed=rng,
@@ -321,9 +322,8 @@ comparison.
 
 [ess]: https://github.com/mariolpantunes/ess
 
-> **`force_weight` changed units in 0.3.0**, and values tuned before then do
-> not carry over. It is EmptySpaceSearch's `attraction_weight`: a scale on a
-> pairwise force, refused at or above 2.5.
+> **`force_weight` changed meaning in 0.6.0** (EmptySpaceSearch 0.8), and values
+> tuned before then do not carry over. It is now ESS's `fitness_weight`.
 
 ## Development
 

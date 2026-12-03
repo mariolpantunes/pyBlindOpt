@@ -5,6 +5,30 @@ with the pre-1.0 caveat that the minor number carries breaking changes.
 
 [semver]: https://semver.org/spec/v2.0.0.html
 
+## 0.6.0 — 2026-12-03
+
+OBLESA moves to EmptySpaceSearch 0.8.
+
+### Breaking
+
+- **Requires `EmptySpaceSearch>=0.8.2`.** Earlier pyBlindOpt releases declare
+  no upper bound and raise `TypeError` in `oblesa` with ESS 0.8.
+- **`oblesa` drops `k_att`, `att_power`, `att_search_mode` and `att_radius`.**
+  ESS builds the fitness terrain itself and chooses its neighbourhood.
+- **`force_weight` is ESS's `fitness_weight`**, default 1.0 (was 0.5, a force
+  scale refused at 2.5). Results of the two scales are not comparable.
+- **Defaults `search_mode='auto'` and `radius=None`.**
+
+### Added
+
+- `oblesa(p=...)`: the toroidal L^p metric of ESS.
+- Non-finite scores no longer stop the initialization.
+
+### Fixed
+
+- The benchmark harness refused its own unguided arms (`ob_null_*`, `ob_a000_*`)
+  because their attraction model is `None`.
+
 ## 0.4.0 — 2026-08-06
 
 Maintenance: the packaging metadata is now checked rather than hand-kept, the

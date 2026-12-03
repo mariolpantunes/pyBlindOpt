@@ -594,6 +594,10 @@ _FIXED = {
 _MODEL_SUFFIX = {"fourier": "f", "idw": "i", "detrended": "d",
                  "projection": "p", "auto": "x"}
 
+#: Knobs of the pre-0.8 ESS attraction estimator. Arms that set one stay in the
+#: table, so old result rows can still be read, but they refuse to run.
+RETIRED_KNOBS = frozenset({"k_att", "att_power", "att_search_mode", "att_radius"})
+
 OBLESA_KNOBS = {}
 for _elab, _eng in _ENGINE_LEVELS.items():
     _guided = _eng.get("force_weight", 0) > 0
@@ -840,12 +844,18 @@ def initial_population(arm, objective, bounds, n_pop, rng, stats=None, info=None
         # other value rather than dropping it: an arm called `_mdet_` that
         # quietly ran `idw` would land in the same directory as the real
         # `_mdet_` rows and the two would be indistinguishable.
-        model = kw.pop("_att_model", "idw")
+        model = kw.pop("_att_model", "idw") or "idw"  # None: unguided arms
         if model != "idw":
             raise ValueError(
                 f"arm {arm!r} names att_model={model!r}, which oblesa no "
                 "longer accepts; those rows are historical, re-run them "
                 "against the commit that measured them")
+        retired = sorted(set(kw) & RETIRED_KNOBS)
+        if retired:
+            raise ValueError(
+                f"arm {arm!r} sets {retired}, which oblesa no longer accepts "
+                "(EmptySpaceSearch 0.8); those rows are historical, re-run "
+                "them against the commit that measured them")
         if stats is not None and arm in ENGINE_LABEL:
             stats["engine"] = ENGINE_LABEL[arm]
         if info is not None:

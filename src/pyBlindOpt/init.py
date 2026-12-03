@@ -269,43 +269,28 @@ def _ess_engine(
     n: int,
     seed=None,
     scores: np.ndarray | None = None,
-    attraction_weight: float = 0.5,
-    placement_weight: float | None = None,
-    k_att: int = 8,
-    att_power: float = 2.0,
-    search_mode: str = "k_nn",
-    radius: float = 0.0,
+    fitness_weight: float = 1.0,
+    p: float = 1.0,
+    search_mode: str = "auto",
+    radius: float | None = None,
     radius_target: int | None = None,
-    att_search_mode: str = "k_nn",
-    att_radius: float = 0.0,
     k_cand: int = 64,
     **ignored,
 ) -> np.ndarray:
     """The EmptySpaceSearch relaxation, behind this module's engine contract.
 
-    `ess.esa` places the points, then relaxes them under a force field guided
-    by the fitness already measured on the pool. This adapts it rather than
-    changing it, because the `accepts`
+    `ess.esa` places the points on the torus and relaxes them under repulsion.
+    With `scores` it also treats the measured pool as a terrain: ESS builds one
+    inverse-distance estimate (neighbourhood size and trust chosen by
+    leave-one-out), damps the uphill part of each step and weighs it in the
+    placement. This adapts it rather than changing it, because the `accepts`
     capability protocol is pyBlindOpt's convention and ESS should not have to
     know about it.
 
-    Two mappings the adapter owns:
-
-    * **Polarity.** ESS's contract is *higher is more attractive*; it is not
-      told whether the caller minimises, and cannot guess. OBLESA minimises,
-      so the scores are negated here. Getting this backwards would pull probes
-      toward the *worst* regions and still return a plausible-looking
-      population, which makes it the one line in the substitution worth
-      staring at.
-    * **`force_weight` arrives as `attraction_weight`, in ESS's units.** It
-      scales a pairwise force bounded by a collapse condition, so it is refused
-      at or above 2.5. `k_cand` maps to `init_pool`; both are candidates per
-      placement.
-
-    The attraction law is `cauchy` rather than ESS's default of "same as the
-    repulsion", because two identical laws are proportional and can never
-    cross -- attraction would only weaken the push instead of pulling. See
-    `ess.esa`.
+    Polarity is the same on both sides: ESS's `fitness` is *lower is better*
+    and OBLESA minimises, so the scores go over unchanged. A non-finite score
+    (a penalised or failed evaluation) is passed as the worst finite one,
+    because ESS refuses it.
 
     Args:
         samples (np.ndarray): Points already occupying the space, shape (M, D).
@@ -314,34 +299,13 @@ def _ess_engine(
         seed: Random seed or Generator.
         scores (np.ndarray | None): Objective values for `samples`, lower
             better. Without them this is pure repulsion.
-        attraction_weight (float): Pull strength in ESS's units. The default
-            is ESS's own measured optimum; it is **not** `force_weight`, see
-            above.
-        k_att (int): Neighbours the attractiveness estimate averages over,
-            and `att_power` its inverse-distance exponent. Together they are
-            the whole of the estimator: `att_model` is pinned to `'idw'`
-            below, so these are the only knobs it has.
-        search_mode (str): ``'k_nn'`` or ``'radius'`` for the repulsion, and
-            `att_search_mode` the same for the attractiveness estimate. They
-            are separate because they are separate uses of the index.
-        radius (float): Normalized interaction radius in ``(0, 1]`` for
-            ``search_mode='radius'``, and `att_radius` the same for the
-            attraction. ``0`` means derive it.
-
-            The scale is a fraction of the torus diameter, and that is the
-            only scale OBLESA can speak in: it hands ESS a set of points and
-            deliberately knows nothing about the geometry they are placed
-            under, so an absolute cutoff is not a number it could form. Pass
-            `ess.radius_for_target(dim, n_points)` to specify one by
-            neighbour count instead -- the useful band is narrow and moves
-            with dimension.
-        radius_target (int | None): Neighbours the auto-derived radius
-            should contain when `radius` is 0; ``None`` takes ESS's per-mode
-            default. The tuning knob of radius mode.
-        placement_weight (float | None): Attraction weight for ESS's placement
-            step alone. None pairs it with `attraction_weight`, which is the
-            sensible default; they are separable so the guided placement and
-            the guided relaxation can be measured apart.
+        fitness_weight (float): Weight of the terrain, non-negative. Zero is
+            pure repulsion.
+        p (float): Exponent of the toroidal L^p metric, at most 1.
+        search_mode (str): ``'auto'``, ``'k_nn'`` or ``'radius'``.
+        radius (float | None): Interaction radius as a fraction of the torus
+            diameter, in (0, 1]. None or 0 derives it.
+        radius_target (int | None): Neighbours a derived radius should hold.
         k_cand (int): Candidates per placement, forwarded as `init_pool`.
         **ignored: Accepted and dropped, for signature compatibility.
 
@@ -351,37 +315,24 @@ def _ess_engine(
     """
     del ignored
 
-    kw = {}
+    fitness = None
     if scores is not None:
-        kw = {
-            "attractiveness": -np.asarray(scores, dtype=float),
-            "attraction_weight": attraction_weight,
-            "placement_weight": placement_weight,
-            # Pinned, not defaulted. ESS's own default is `'auto'`, which
-            # cross-validates and can land on a fit carrying `2d`
-            # coefficients -- and OBLESA supplies `2 * n_pop` anchors, a count
-            # set by the population rather than by the dimension. Dropping
-            # this line does not remove a choice, it silently makes the other
-            # one. See `oblesa`'s docstring for the measured difference.
-            "att_model": "idw",
-            "k_att": k_att,
-            "att_power": att_power,
-            "attraction_metric": "cauchy",
-            "attraction_kwargs": {"power": 1.0},
-            # Only meaningful alongside an attractiveness field, so they sit
-            # inside the same guard that builds one.
-            "att_search_mode": att_search_mode,
-            "att_radius": att_radius,
-        }
-    return ess.esa(samples, bounds, n=n, seed=seed, init_pool=k_cand,
-                   search_mode=search_mode, radius=radius,
-                   radius_target=radius_target, **kw)
+        fitness = np.asarray(scores, dtype=float).ravel()
+        finite = np.isfinite(fitness)
+        if not finite.any():
+            fitness = None
+        elif not finite.all():
+            fitness = np.where(finite, fitness, fitness[finite].max())
+
+    return ess.esa(samples, bounds, n=n, seed=seed, fitness=fitness,
+                   fitness_weight=fitness_weight, p=p,
+                   search_mode=search_mode, radius=radius,  # type: ignore[reportArgumentType]
+                   radius_target=radius_target, init_pool=k_cand)
 
 
 _ess_engine.accepts = frozenset(  # type: ignore[reportFunctionMemberAccess]
-    {"scores", "k_cand", "attraction_weight", "k_att", "att_power",
-     "search_mode", "radius", "radius_target",
-     "att_search_mode", "att_radius"})
+    {"scores", "k_cand", "fitness_weight", "p", "search_mode", "radius",
+     "radius_target"})
 
 
 def uniform_engine(
@@ -473,19 +424,16 @@ def oblesa(
     selection: str = "best",
     opp: str = "quasi",
     opp_ess: bool = False,
-    force_weight: float = 0.5,
+    force_weight: float = 1.0,
     seed: int | np.random.Generator | None = None,
     n_jobs: int = 1,
     n_ess: int | None = None,
     rounds: int = 1,
     k_cand: int = 64,
-    k_att: int = 8,
-    att_power: float = 2.0,
-    search_mode: str = "k_nn",
-    radius: float = 0.0,
+    p: float = 1.0,
+    search_mode: str = "auto",
+    radius: float | None = None,
     radius_target: int | None = None,
-    att_search_mode: str = "k_nn",
-    att_radius: float = 0.0,
     engine: collections.abc.Callable | None = None,
     diversity_weight: float = 0.25,
 ) -> np.ndarray:
@@ -561,11 +509,11 @@ def oblesa(
             does nothing on `de` or `egwo`. Left False because flipping a
             default changes every downstream comparison, not because the
             evidence favours False.
-        force_weight (float): Attraction strength, as ESS's
-            `attraction_weight`. Bounded by a collapse condition: ESS refuses
-            anything at or above 2.5. Zero reduces the placement to pure
-            novelty, which makes a sweep over this an ablation rather than a
-            comparison of two methods.
+        force_weight (float): How strongly the measured fitness shapes the
+            probes, as ESS's `fitness_weight`: uphill motion on the fitness
+            terrain is damped and the placement weighs it. Non-negative. Zero
+            reduces the placement to pure novelty, which makes a sweep over
+            this an ablation rather than a comparison of two methods.
         seed (int | Generator | None): Random seed or Generator instance.
         n_jobs (int): Number of parallel jobs for objective evaluation.
         n_ess (int | None): Size of the empty-space block. Defaults to `n_pop`.
@@ -623,81 +571,18 @@ def oblesa(
             more expensive. ESS relaxes the block afterwards, so the
             placement only has to be a reasonable starting point: raising this
             to 2048 costs 4.5-7.1x and returns the same population.
-        k_att (int): Neighbours the attractiveness of an unmeasured position
-            is averaged over, and `att_power` the inverse-distance exponent
-            weighting them. Forwarded to the engine when it declares them in
-            its `accepts`; ignored by engines that do not.
-        search_mode (str): How the ESS relaxation finds neighbours --
-            ``'k_nn'`` fixes the neighbour *count*, ``'radius'`` fixes the
-            *volume*. `att_search_mode` is the same choice for the
-            attractiveness estimate, and is separate on purpose: they are two
-            different uses of the index and nothing requires a run to make
-            the same choice twice.
-        radius (float): Normalized interaction radius in ``(0, 1]`` when
-            `search_mode` is ``'radius'``, and `att_radius` the same for
-            `att_search_mode`. ``0`` derives one.
+        p (float): Exponent of the toroidal L^p metric the probes are searched
+            and relaxed in, ``geometry.P_MIN <= p <= 1``.
+        search_mode (str): How ESS finds neighbours: ``'auto'`` (ESS chooses
+            by size and dimension), ``'k_nn'`` or ``'radius'``.
+        radius (float | None): Normalized interaction radius in ``(0, 1]``, a
+            fraction of the torus diameter. None or ``0`` derives it.
+        radius_target (int | None): Neighbours the derived radius should
+            contain. None takes ESS's default.
 
-            Normalized rather than given in the units `bounds` is in,
-            because for this metric there is no such number. ESS min-maxes
-            each axis onto [0, 1] *independently* and its distance is an L1
-            sum over all of them, so the radius is a sum of `dim`
-            dimensionless per-axis fractions -- a length in the caller's
-            units only if every axis shares a unit and a width, which
-            `bounds` need not. It is also the only scale that crosses the
-            boundary cleanly: OBLESA holds points ESS produced and not the
-            geometry it produced them under.
-
-            Per axis it reads directly: ``radius / 2`` is the mean fraction
-            of each axis's own range the ball reaches. On bounds of
-            [-5, 5], ``radius=0.2`` reaches 1.0 in the caller's units on a
-            typical axis.
-
-            Do not set it by hand in high dimension. The value holding a
-            fixed neighbour count converges on 1/2, so at dim=1000 the whole
-            range from 1 to 64 neighbours spans 0.474 to 0.491.
-            `ess.radius_for_target(dim, n)` turns a neighbour count into a
-            value for this argument, which is the usable way in.
-        radius_target (int | None): Neighbours the auto-derived radius
-            should contain. ``None`` takes ESS's per-mode default -- 2 for
-            k-NN, where the radius only scales the force law, and 5 for
-            radius mode, where it is the search cutoff and 2 leaves roughly
-            one point in eight without a neighbour. This is how radius mode
-            is meant to be tuned, and it is
-            the whole of its appeal: `k_nn` needs a `k` chosen per problem,
-            where radius mode derives its own from the point density and
-            only asks how *many* neighbours are wanted -- a question with a
-            sensible answer that does not move with the dimension. It is
-            near-parametric rather than parameter-free, but the parameter is
-            one a user can actually reason about.
-
-            Forwarded only to engines that declare these in their `accepts`.
-
-            **These are the estimator, now that there is only one.** The model
-            was a parameter until a 468-arm factorial settled it, and the
-            answer was not close enough to keep the choice open. Fitted models
-            carry `2d` coefficients while OBLESA supplies `2 * n_pop` anchors
-            -- a count set by the population, not by the dimension -- so
-            identifiability needs `n_pop > d`, a population growing linearly
-            in dimension where every anchor is a paid objective call.
-
-            Measured as the share of the selected population won by the
-            relaxed block at `force_weight=2`, where 33% is parity:
-
-            ============  =====  =====  =====  =====
-            estimator     d=8    d=16   d=32   d=64
-            ============  =====  =====  =====  =====
-            detrended     70.4   41.9   18.0   13.8
-            projection    71.4   56.8   41.1   27.9
-            inverse dist  74.9   73.1   72.1   71.0
-            auto          70.9   72.2   70.0   64.1
-            ============  =====  =====  =====  =====
-
-            Inverse-distance weighting is also the only one bounded by
-            construction -- a convex combination of measured values cannot
-            leave their range -- and the sweep found that is what protects the
-            spread repulsion produced: at `d=100` the closest pair in the
-            selected population sits at 3.116 under it against 2.797 under a
-            detrended fit, a 10.2% collapse that grows with dimension.
+            These four are forwarded only to engines that declare them in
+            their `accepts`. The fitness terrain's own neighbourhood size is
+            chosen by ESS (leave-one-out), so it is not a knob here.
 
         engine (Callable | None): The empty-space backend, called as
             `engine(samples, bounds, n=..., seed=..., ...)`. None selects
@@ -744,8 +629,7 @@ def oblesa(
         )
     if force_weight < 0.0:
         raise ValueError(
-            "force_weight is an attraction strength and must be >= 0; a "
-            f"negative value would pull probes toward the worst regions, got "
+            "force_weight is a fitness weight and must be >= 0, got "
             f"{force_weight}"
         )
     if k_cand < 1:
@@ -796,22 +680,15 @@ def oblesa(
     eng_kw = {}
     if "k_cand" in accepts:
         eng_kw["k_cand"] = k_cand
-    # `force_weight` under whichever name the engine calls it. ESS scales a
-    # pairwise force; an external engine scoring a candidate cloud calls the
-    # same knob `lam`. One `force` level, one attraction strength, whatever
-    # the backend spells it.
-    if "attraction_weight" in accepts:
-        eng_kw["attraction_weight"] = force_weight
+    # `force_weight` under whichever name the engine calls it: ESS calls it
+    # `fitness_weight`, an external engine scoring a candidate cloud `lam`.
+    if "fitness_weight" in accepts:
+        eng_kw["fitness_weight"] = force_weight
     elif "lam" in accepts:
         eng_kw["lam"] = force_weight
-    # The rest pass through under their own names, so they are a table
-    # rather than a line each -- the two above are here as `if`s because
-    # they are the ones that get *renamed* on the way.
-    for name, value in (("k_att", k_att), ("att_power", att_power),
-                        ("search_mode", search_mode), ("radius", radius),
-                        ("radius_target", radius_target),
-                        ("att_search_mode", att_search_mode),
-                        ("att_radius", att_radius)):
+    # The rest pass through under their own names.
+    for name, value in (("p", p), ("search_mode", search_mode),
+                        ("radius", radius), ("radius_target", radius_target)):
         if name in accepts:
             eng_kw[name] = value
 
