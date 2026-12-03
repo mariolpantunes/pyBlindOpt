@@ -61,20 +61,32 @@ population, and each is scored only against its own random baseline.
 from __future__ import annotations
 
 import argparse
+import collections.abc
 import json
 import math
 import os
 import time
+import types
+import typing
 import zlib
 
 import numpy as np
 
+import pyBlindOpt.abc_opt as abc_opt
 import pyBlindOpt.cs as cs
 import pyBlindOpt.de as de
 import pyBlindOpt.egwo as egwo
+import pyBlindOpt.fa as fa
 import pyBlindOpt.functions as functions
 import pyBlindOpt.ga as ga
+import pyBlindOpt.gwo as gwo
+import pyBlindOpt.hba as hba
+import pyBlindOpt.hc as hc
+import pyBlindOpt.hho as hho
 import pyBlindOpt.init as init
+import pyBlindOpt.pso as pso
+import pyBlindOpt.rs as rs
+import pyBlindOpt.sa as sa
 import pyBlindOpt.utils as utils
 
 # Eight functions in two halves, because the halves test different things.
@@ -545,7 +557,53 @@ _SELECTION_LEVELS = {
     "s50": ("best", 0.50),
 }
 
-#: The optimizer itself, as `(entry point, fixed keywords)`.
+class Optimizer(typing.NamedTuple):
+    """One search, with the fixed keywords that pin its variant.
+
+    Callable, so a caller runs it without unpacking anything and without
+    knowing that some entries carry keywords and others do not::
+
+        OPTIMIZERS["jade"](objective, bounds, population=pop, n_pop=30)
+
+    `recovery` is the ladder this whole sweep is read along -- how much of a
+    bad start the search can undo on its own:
+
+    * ``"local"`` -- moves one point by a perturbation and keeps or rejects
+      it. Nothing here can reach a region the initial population missed, so
+      these should show the largest initializer effect.
+    * ``"swarm"`` -- points are pulled toward incumbents. A region can be
+      reached by drift but never synthesised, so partial recovery.
+    * ``"recombining"`` -- offspring are built from two or more parents, so
+      a coordinate combination absent from the pool can be created outright.
+      These should show the smallest effect.
+
+    It is a field rather than a comment because the ordering is the
+    hypothesis: if initialization matters more the dumber the search, the
+    measured effect has to sort by this, and an analysis needs to group by it
+    without hard-coding a list it will forget to update.
+    """
+
+    run: collections.abc.Callable[..., tuple]
+    kwargs: collections.abc.Mapping[str, typing.Any] = types.MappingProxyType({})
+    recovery: str = "recombining"
+
+    def __call__(self, objective, bounds, **overrides):
+        return self.run(objective, bounds, **{**self.kwargs, **overrides})
+
+
+def _de(mutation: de.Mutation,
+        adaptation: de.Adaptation = de.Adaptation.FIXED, **kw) -> Optimizer:
+    """A DE arm. Every one differs only in its mutation and its adaptation,
+    so the entry point and the recovery class are written once rather than
+    six times -- and both axes are named rather than spelled, so an arm that
+    asks for a strategy DE does not have fails here instead of in the sweep.
+    """
+    return Optimizer(de.differential_evolution,
+                     types.MappingProxyType({"variant": de.Variant(mutation),
+                                             "policy": adaptation, **kw}))
+
+
+#: The recovery ladder, widest end to widest end.
 #:
 #: **Every OBLESA measurement before the 86-arm sweep used `best/1/bin`** --
 #: the only DE arm that fails outright on multimodal landscapes, and the one
@@ -555,24 +613,60 @@ _SELECTION_LEVELS = {
 #: `jade`, so a single optimizer cannot separate "this initializer is good"
 #: from "this optimizer cannot recover from a bad start".
 #:
-#: The five here span that recovery ability rather than sampling one point of
-#: it. `de` and `ga` carry no adaptation at all; `cs` and `egwo` adapt their
-#: step but not their parameters; `jade` adapts `F` and `CR` per individual
-#: from its own success history and is the strongest recoverer in the repo.
-#: If initialization matters more the dumber the search, the effect must
-#: order along that axis -- and if it does not, that is the finding.
+#: Five searches sampled that axis; eighteen span it. The additions are not
+#: variety for its own sake -- each fills a rung the five left empty:
+#:
+#: * `hc` and `sa` are the bottom, and the five had no bottom. All of them
+#:   recombine, and recombination *is* the recovery mechanism, so the ladder
+#:   was measuring its own top half.
+#: * `rs` is the search ablation. It evaluates the supplied population, keeps
+#:   its best, and from then on draws a fresh uniform batch every generation
+#:   and never looks at the previous one -- so the initializer reaches the
+#:   result through exactly one channel, the quality of the best point it
+#:   handed over, with no search dynamics on top. That is not a noise floor:
+#:   a better initializer genuinely helps `rs`, and it is the only arm where
+#:   the *whole* margin is attributable to selection rather than to how the
+#:   search used what it was given. It also decays with budget by
+#:   construction, since 500*d uniform draws eventually beat any starting
+#:   best, which makes it the reference for how much of an initializer's
+#:   advantage is simply a head start.
+#: * The swarm rungs (`pso`, `gwo`, `hho`, `hba`, `abc`, `fa`) drift toward
+#:   incumbents without ever synthesising a new coordinate combination, which
+#:   is the middle of the mechanism and was represented by `cs` and `egwo`
+#:   alone.
+#: * The DE variants separate *which* mutation from *how* it is controlled.
+#:   `rand/1` and `best/1` bracket the diversity-greed axis at fixed
+#:   parameters; `current-to-best/1` is the rotationally invariant standard;
+#:   `jade` and `shade` adapt `F` and `cr` from their own success history,
+#:   and `sade` adapts which strategy to use instead. That is four distinct
+#:   kinds of adaptation over one mutation library, which is the comparison
+#:   the DE literature actually turns on.
 #:
 #: Every arm is compared only against the *same optimizer's* random baseline
-#: (AR, Eq. 3, is a within-optimizer ratio), so the five needing different
-#: numbers of evaluations per iteration costs nothing here.
-OPTIMIZERS = {
-    "de": (de.differential_evolution,
-           {"variant": "best/1/bin", "policy": "fixed"}),
-    "jade": (de.differential_evolution,
-             {"variant": "current-to-pbest/1/bin", "policy": "jade"}),
-    "ga": (ga.genetic_algorithm, {}),
-    "cs": (cs.cuckoo_search, {}),
-    "egwo": (egwo.enhanced_grey_wolf_optimization, {}),
+#: (AR, Eq. 3, is a within-optimizer ratio), so arms needing different
+#: numbers of evaluations per iteration cost nothing here.
+OPTIMIZERS: dict[str, Optimizer] = {
+    # -- local: one point, one perturbation, keep or reject ---------------
+    "hc": Optimizer(hc.hill_climbing, recovery="local"),
+    "sa": Optimizer(sa.simulated_annealing, recovery="local"),
+    "rs": Optimizer(rs.random_search, recovery="local"),
+    # -- swarm: drift toward incumbents, no recombination -----------------
+    "pso": Optimizer(pso.particle_swarm_optimization, recovery="swarm"),
+    "cs": Optimizer(cs.cuckoo_search, recovery="swarm"),
+    "gwo": Optimizer(gwo.grey_wolf_optimization, recovery="swarm"),
+    "egwo": Optimizer(egwo.enhanced_grey_wolf_optimization, recovery="swarm"),
+    "hho": Optimizer(hho.harris_hawks_optimization, recovery="swarm"),
+    "hba": Optimizer(hba.honey_badger_algorithm, recovery="swarm"),
+    "abc": Optimizer(abc_opt.artificial_bee_colony, recovery="swarm"),
+    "fa": Optimizer(fa.firefly_algorithm, recovery="swarm"),
+    # -- recombining: offspring built from several parents ----------------
+    "ga": Optimizer(ga.genetic_algorithm),
+    "de": _de(de.Mutation.BEST_1),
+    "de_rand1": _de(de.Mutation.RAND_1),
+    "de_ctb": _de(de.Mutation.CURRENT_TO_BEST_1),
+    "jade": _de(de.Mutation.CURRENT_TO_PBEST_1, de.Adaptation.JADE),
+    "shade": _de(de.Mutation.CURRENT_TO_PBEST_1, de.Adaptation.SHADE),
+    "sade": _de(de.Mutation.RAND_1, de.Adaptation.SADE),
 }
 
 #: Knobs held fixed so the budget goes to what is genuinely unknown.
@@ -1043,7 +1137,15 @@ F11_ARMS = [a for a in OBLESA_KNOBS if a.startswith("f11_")]
 #:
 #: `rr` throughout: both halves on radius is the configuration whose selling
 #: point is the absence of a `k`, and a mixed arm would keep one.
-F12_TARGET = {"t01": 1, "t02": 2, "t04": 4, "t08": 8, "t16": 16, "t32": 32}
+#: The grid ran 1..32 and **32 was still the best value at every dimension
+#: from 20 up**, which means the optimum was off the end of the grid exactly
+#: where the effect is largest. A heuristic fitted to that would be fitted to
+#: censored data. These extend it until the neighbourhood stops being local:
+#: at d=100 a target of 128 is 43% of the 3N pool, and below d=10 even 64
+#: exceeds the pool and saturates against `l1_radius_for_count`'s clamp, so
+#: the high end is only meaningful in the dimensions stage h covers.
+F12_TARGET = {"t01": 1, "t02": 2, "t04": 4, "t08": 8, "t16": 16, "t32": 32,
+              "t48": 48, "t64": 64, "t96": 96, "t128": 128}
 
 for _bl, _base in F9_BASE.items():
     for _tl, _t in F12_TARGET.items():
@@ -1067,13 +1169,99 @@ F12_ARMS = [a for a in OBLESA_KNOBS if a.startswith("f12_")]
 #: never drew; comparing a `rounds=3` arm (5N) to the same control handed it
 #: one for free. Neither is a fair test of whether the empty-space stage is
 #: doing anything, which is the only thing these arms exist to decide.
+#: `random7x` covers `rounds=5`, which spends 2N + 5N. Without it that arm
+#: would be the only one in the factorial scored against a pool it never
+#: drew, which is the exact defect these controls were added to fix.
 RANDOM_KX = {"random3x": 3, "random4x": 4, "random5x": 5,
-             "random6x": 6, "random8x": 8}
+             "random6x": 6, "random7x": 7, "random8x": 8}
 #: `(numerator, denominator)` of the random half; the opposites double it.
 #: `obl15x` keeps its original `(3 * n_pop) // 2` so the name still means what
 #: it meant, and `obl2x` is unchanged at exactly 2N + 2N.
 OBL_KX = {"obl15x": (3, 2), "obl2x": (2, 1), "obl25x": (5, 2),
-          "obl3x": (3, 1), "obl4x": (4, 1)}
+          "obl3x": (3, 1), "obl35x": (7, 2), "obl4x": (4, 1)}
+
+#: **Does a round buy anything, and is it the attraction that buys it?**
+#:
+#: `rounds` was the largest single effect two sweeps found, and the stated
+#: reason is that each round's probes enter the next field fit *as measured
+#: points* -- so the attractiveness estimate has more real data to work from.
+#: That is a claim about the attraction, and it has never been separated from
+#: "more probes is better". If it is right, rounds must help *more* when the
+#: attraction is on than when it is off. `force_weight=0` is the ablation
+#: where the estimate is never consulted, so the difference between the two
+#: columns is the part rounds buy through attraction rather than through
+#: sheer count.
+#:
+#: Every arm here holds `n_ess` fixed, so a round is a round and not a bigger
+#: block; the pool grows with `rounds`, which is what `V8_COST_CONTROLS`
+#: exists to match.
+F13_ROUNDS = {"r1": 1, "r2": 2, "r3": 3, "r5": 5}
+F13_WEIGHT = {"w000": 0.0, "w100": 1.0, "w200": 2.0}
+
+for _rl, _r in F13_ROUNDS.items():
+    for _wl, _w in F13_WEIGHT.items():
+        OBLESA_KNOBS[f"f13_{_rl}_{_wl}"] = {
+            "selection": "best", "rounds": _r, "diversity_weight": 0.0,
+            "opp": "standard", "opp_ess": False, "_n_ess_mult": 1.0,
+            "force_weight": _w}
+
+F13_ARMS = [a for a in OBLESA_KNOBS if a.startswith("f13_")]
+
+#: **What force weight, at what dimension, for which search?**
+#:
+#: `f13` sampled the weight at 0, 1 and 2 and found the whole rounds effect
+#: living in it: with the attraction off, extra rounds are worth nothing at
+#: any dimension; with it at 2, `cs` improves monotonically to `rounds=5`
+#: while `ga` and `jade` get monotonically *worse* above d=100. Three levels
+#: cannot say whether that is a peak, a plateau or a curve still climbing,
+#: and the shipped default sits at 0.50 -- below every level tested.
+#:
+#: So the grid is refined where the answer has to be read off it. 0.25
+#: brackets the default from below, 0.75 and 1.50 fill the interior, and 2.40
+#: extends past the best level `f13` had -- as far as it can be extended, see
+#: below -- so a maximum inside the range can be distinguished from an edge. `rounds` keeps only 1 and 3: its shape is
+#: already measured at four levels, and the budget is better spent on the
+#: axis that is not.
+#:
+#: Everything else matches `f13` exactly -- same selection, same opposition,
+#: same `n_ess` -- so the two grids are one dataset and the f13 cells are not
+#: recomputed, they are extended.
+F14_ROUNDS = {"r1": 1, "r3": 3}
+#: 2.40 rather than 3.00 at the top, and the reason is a hard limit rather
+#: than a preference. ESS refuses a weight where the attraction would
+#: out-pull the repulsion at contact -- every active point would collapse
+#: onto its most attractive neighbour and the plateau detector would call it
+#: convergence. With OBLESA's pinned laws that ceiling is exactly
+#: `F_rep(0) / F_att(0) = 5 / 2 = 2.5`: gaussian repulsion at alpha=5 against
+#: cauchy attraction at alpha=2. A `w300` arm therefore does not run slowly
+#: or badly, it raises, which is how the first submission of this grid found
+#: the number.
+#:
+#: That is worth stating where the grid is defined, because it bounds the
+#: answer the grid can give: if the weight curve is still climbing at 2.40,
+#: the next question is not "what weight" but "what attraction law", since no
+#: weight above 2.5 exists to test with these two.
+F14_WEIGHT = {"w000": 0.00, "w025": 0.25, "w050": 0.50, "w075": 0.75,
+              "w100": 1.00, "w150": 1.50, "w200": 2.00, "w240": 2.40}
+
+for _rl, _r in F14_ROUNDS.items():
+    for _wl, _w in F14_WEIGHT.items():
+        OBLESA_KNOBS[f"f14_{_rl}_{_wl}"] = {
+            "selection": "best", "rounds": _r, "diversity_weight": 0.0,
+            "opp": "standard", "opp_ess": False, "_n_ess_mult": 1.0,
+            "force_weight": _w}
+
+F14_ARMS = [a for a in OBLESA_KNOBS if a.startswith("f14_")]
+
+#: The controls `f14` needs, and only those. Its arms spend 3N (`rounds=1`)
+#: or 5N (`rounds=3`), so two pool-matched pairs cover every cell; the full
+#: `V8_COST_CONTROLS` ladder would spend budget matching 6N, 7N and 8N pools
+#: that nothing in this grid draws. The five alternatives ride along because
+#: adding two optimizers means every comparison they appear in has to be
+#: re-measured under them -- an `lhs` row scored on five optimizers says
+#: nothing about `sa`.
+F14_CONTROLS = ["random3x", "obl15x", "random5x", "obl25x",
+                "random", "lhs", "sobol", "obl", "qobl"]
 
 V8_BASELINES = ["random", "lhs", "sobol", "obl", "qobl", "obl2x", "random4x"]
 
@@ -1081,7 +1269,8 @@ V8_BASELINES = ["random", "lhs", "sobol", "obl", "qobl", "obl2x", "random4x"]
 #: mismatch was found, rather than folded into `V8_BASELINES`, so the arms
 #: already on disk keep their identity and resume for free.
 V8_COST_CONTROLS = ["random3x", "obl15x", "random5x", "obl25x",
-                    "random6x", "obl3x", "random8x", "obl4x"]
+                    "random6x", "obl3x", "random7x", "obl35x",
+                    "random8x", "obl4x"]
 
 
 #: **Population rules, the axis every earlier sweep pinned.** `n_pop=30` was
@@ -1237,7 +1426,7 @@ def one_cell(init_arm, fname, d, seed, n_pop, n_iter, optimizers):
     }
 
     for opt_key in optimizers:
-        optimize, opt_kw = OPTIMIZERS[opt_key]
+        optimize = OPTIMIZERS[opt_key]
         trace = _Trace()
         # A fresh counter per optimizer: `total_evals` is that optimizer's
         # own budget, and a shared one would accumulate across the five.
@@ -1248,9 +1437,12 @@ def one_cell(init_arm, fname, d, seed, n_pop, n_iter, optimizers):
         # should not depend on a property of thirteen other modules holding.
         _, score = optimize(
             counted, bounds, population=pop.copy(), n_pop=n_pop, n_iter=n_iter,
-            seed=np.random.default_rng(2**31 - seed), callback=trace, **opt_kw)
+            seed=np.random.default_rng(2**31 - seed), callback=trace)
         yield {
             "arm": f"{init_arm}@{opt_key}", "optimizer": opt_key,
+            # The ladder rung, carried on the row so an analysis can group by
+            # recovery without re-deriving the classification from a list.
+            "recovery": optimize.recovery,
             "score": float(score), "total_evals": int(counted.n),
             "curve": trace.best, **shared,
         }

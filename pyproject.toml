@@ -21,6 +21,8 @@ ignore = [
 
 [tool.basedpyright]
 typeCheckingMode = "standard"
+venvPath = "."
+venv = "venv"
 # The tests and the benchmark harness, not just the library. Scoped to `src`
 # this missed `callback=stopper.callback` in `examples/tune_oblesa.py` --
 # `EarlyStopping` defines `__call__` and has no such attribute, so the tuner
