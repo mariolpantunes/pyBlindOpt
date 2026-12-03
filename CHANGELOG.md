@@ -29,6 +29,11 @@ OBLESA moves to EmptySpaceSearch 0.8.
 - The benchmark harness refused its own unguided arms (`ob_null_*`, `ob_a000_*`)
   because their attraction model is `None`.
 
+### Fixed
+
+- joblib 1.6 no longer vendors cloudpickle: closures and lambdas run on
+  processes again.
+
 ## 0.4.0 — 2026-08-06
 
 Maintenance: the packaging metadata is now checked rather than hand-kept, the
