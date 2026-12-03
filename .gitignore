@@ -148,6 +148,7 @@ examples/out/
 *.md
 !README.md
 !CHANGELOG.md
+!SPEC.md
 
 # Measurement scaffolding. This is a library; the index carries the library,
 # its tests, and nothing whose job is to produce a number once. Cluster
