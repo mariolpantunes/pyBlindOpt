@@ -7,8 +7,10 @@ to modify behavior (e.g., Early Stopping).
 """
 
 
+import typing
 import warnings
 
+import ess  # type: ignore[reportMissingImports]
 import numpy as np
 
 
@@ -166,3 +168,433 @@ class ClampBounds:
             np.ndarray: The clipped population.
         """
         return np.clip(population, self.bounds[:, 0], self.bounds[:, 1])
+
+
+class EmptySpaceMutation:
+    """
+    Replaces the worst members by points that ESS places in unexplored space.
+
+    **Every epoch** the callback archives unique evaluated points (positions
+    and scores) and tracks generic optimization-progress signals: stagnation
+    epochs since the last best-score improvement and normalized population
+    spread in search space.
+
+    **At a mutation event** (by default when the optimizer stagnates for
+    `patience` epochs, respecting `cooldown`; or randomly at `probability`
+    per epoch when `trigger='probabilistic'`), it builds a stratified anchor
+    set from the archive (thinned elite anchors for ESS's `InverseDistance`
+    fitness terrain plus farthest-point coverage anchors for fair repulsion)
+    and asks `ess.esa` for $m$ points to replace the $m$ worst members. The
+    best members are never touched.
+
+    **Batch-size note (SPEC):** The callback returns the edited population
+    without evaluating it; `Optimizer._process_callbacks` re-evaluates only
+    the $m$ changed rows (`m < n_pop`). Like `cuckoo_search`, this is a
+    documented partial-batch exception when `fraction < 1.0`. Objectives that
+    require strict `n_pop`-sized batches (e.g. live neuro-evolution servers)
+    must account for this (see `SPEC.md`).
+
+    **Action:** with stratified anchors $A_s \\subseteq A$ and worst members $W$,
+    $$ W \\leftarrow \\mathrm{esa}(A_s, n=m, \\mathrm{fitness}=f(A_s)) $$
+    """
+
+    def __init__(
+        self,
+        bounds: np.ndarray,
+        *,
+        fraction: float = 0.2,
+        trigger: typing.Literal["stagnation", "probabilistic"] = "stagnation",
+        patience: int = 10,
+        min_delta: float = 1e-6,
+        cooldown: int = 5,
+        probability: float = 0.1,
+        warmup: int = 1,
+        fitness_weight: float = 1.0,
+        adaptive_weight: bool = True,
+        anchors: int | None = None,
+        elite_ratio: float = 0.3,
+        log_dims: np.ndarray | None = None,
+        p: float = 1.0,
+        search_mode: str = "auto",
+        radius: float | None = None,
+        radius_target: int | None = None,
+        k_cand: int = 64,
+        seed: int | np.random.Generator | None = None,
+    ) -> None:
+        """
+        Args:
+            bounds (np.ndarray): The min/max bounds matrix, shape $(d, 2)$.
+            fraction (float): Share of the population replaced per event, in
+                $(0, 1)$; at least one member, never the best.
+            trigger (str): ``'stagnation'`` (default, fires only when the best
+                score stalls for `patience` epochs, avoiding disruption to
+                converging optimizers such as JADE/SHADE) or
+                ``'probabilistic'`` (fires each epoch with `probability`).
+            patience (int): Stagnant epochs before firing in ``'stagnation'``
+                mode, at least 1.
+            min_delta (float): Minimum relative/absolute improvement in the
+                best score that resets the stagnation counter, at least 0.
+            cooldown (int): Minimum epochs between consecutive mutation
+                events, at least 0.
+            probability (float): Chance of a mutation event per epoch in
+                ``'probabilistic'`` mode, in $(0, 1]$.
+            warmup (int): Epochs before the first event; the archive needs
+                a few generations to describe the landscape.
+            fitness_weight (float): Weight of the ESS fitness terrain
+                (`ess.esa` ``fitness_weight``), at least 0; ``0.0`` disables
+                guidance and runs pure repulsion.
+            adaptive_weight (bool): When ``True``, damps `fitness_weight`
+                when normalized population spread collapses below 5% so a
+                tightly trapped population escapes its local optimum instead
+                of being pulled back into it.
+            anchors (int | None): Maximum archived points handed to ESS per
+                event. ``None`` (default) auto-sizes to
+                ``max(64, min(256, 4 * d_free))`` for high-dimensional scaling.
+                The archive itself keeps every unique point.
+            elite_ratio (float): Fraction of anchors allocated to thinned
+                top-scoring points for fitness-field estimation, in $[0, 1)$.
+                The remainder covers the explored archive by toroidal $L^p$
+                farthest-point sampling.
+            log_dims (np.ndarray | None): Boolean mask of the dimensions to
+                place in log space, for positive parameters whose box spans
+                decades.
+            p (float): Exponent of the toroidal $L^p$ metric in $(0, 1]$,
+                used both by anchor sampling and by `ess.esa`.
+            search_mode (str): ESS neighbour mode: ``'auto'``, ``'k_nn'`` or
+                ``'radius'``.
+            radius (float | None): Normalized ESS interaction radius in
+                $(0, 1]$, or ``None`` to derive it.
+            radius_target (int | None): Target neighbour count for a derived
+                radius.
+            k_cand (int): Candidates per placement, forwarded as ESS
+                ``init_pool``.
+            seed (int | np.random.Generator | None): Source of randomness.
+
+        Raises:
+            ValueError: If an argument is outside its valid range or a
+                `log_dims` dimension is not strictly positive.
+        """
+        if trigger not in ("stagnation", "probabilistic"):
+            raise ValueError(
+                f"trigger must be 'stagnation' or 'probabilistic', got {trigger!r}"
+            )
+        if not 0.0 < probability <= 1.0:
+            raise ValueError(f"probability must be in (0, 1], got {probability}")
+        if not 0.0 < fraction < 1.0:
+            raise ValueError(f"fraction must be in (0, 1), got {fraction}")
+        if patience < 1:
+            raise ValueError(f"patience must be at least 1, got {patience}")
+        if min_delta < 0.0:
+            raise ValueError(f"min_delta must be non-negative, got {min_delta}")
+        if cooldown < 0:
+            raise ValueError(f"cooldown must be at least 0, got {cooldown}")
+        if warmup < 0:
+            raise ValueError(f"warmup must be at least 0, got {warmup}")
+        if fitness_weight < 0.0:
+            raise ValueError(
+                f"fitness_weight must be non-negative, got {fitness_weight}"
+            )
+        if anchors is not None and anchors < 2:
+            raise ValueError(f"anchors must be at least 2, got {anchors}")
+        if not 0.0 <= elite_ratio < 1.0:
+            raise ValueError(f"elite_ratio must be in [0, 1), got {elite_ratio}")
+        if not 0.0 < p <= 1.0:
+            raise ValueError(f"p must be in (0, 1], got {p}")
+        if k_cand < 1:
+            raise ValueError(f"k_cand must be at least 1, got {k_cand}")
+
+        self.bounds = np.array(bounds, dtype=float)
+        self.fraction = float(fraction)
+        self.trigger = trigger
+        self.patience = int(patience)
+        self.min_delta = float(min_delta)
+        self.cooldown = int(cooldown)
+        self.probability = float(probability)
+        self.warmup = int(warmup)
+        self.fitness_weight = float(fitness_weight)
+        self.adaptive_weight = bool(adaptive_weight)
+        self.anchors = anchors
+        self.elite_ratio = float(elite_ratio)
+        n_dim = self.bounds.shape[0]
+        mask = (
+            np.zeros(n_dim, dtype=bool)
+            if log_dims is None
+            else np.asarray(log_dims, dtype=bool)
+        )
+        if mask.shape != (n_dim,):
+            raise ValueError(
+                f"log_dims shape {mask.shape} does not match bounds dim {n_dim}"
+            )
+        if np.any(self.bounds[mask, 0] <= 0):
+            raise ValueError("log_dims needs strictly positive bounds")
+        self.log_dims = mask
+        self.p = float(p)
+        self.search_mode = search_mode
+        self.radius = radius
+        self.radius_target = radius_target
+        self.k_cand = int(k_cand)
+        self.rng = np.random.default_rng(seed)
+
+        # ESS divides by the box width, so fixed parameters stay out of it.
+        self.free = self.bounds[:, 1] > self.bounds[:, 0]
+        self._n_free = int(self.free.sum())
+        self.search_bounds = self._to_search(self.bounds.T).T
+        self._free_bounds = self.search_bounds[self.free]
+        self._free_width = self._free_bounds[:, 1] - self._free_bounds[:, 0]
+
+        # Amortized O(1) doubling archive buffer (avoids O(T^2) vstack copies).
+        self._cap = 128
+        self._size = 0
+        self._buf_x = np.empty((self._cap, self._n_free), dtype=float)
+        self._buf_f = np.empty(self._cap, dtype=float)
+        self._seen: set[bytes] = set()
+
+        # Generic optimization-trajectory state.
+        self._best_score = np.inf
+        self.stagnation = 0
+        self._last_event_epoch = -10**9
+        self.pop_spread = 1.0
+        self.events = 0
+        self.replaced = 0
+        self.last_stats: dict | None = None
+
+    @property
+    def archive_x(self) -> np.ndarray:
+        """Archived positions in free search coordinates, shape $(N, D_{free})$."""
+        return self._buf_x[: self._size]
+
+    @property
+    def archive_f(self) -> np.ndarray:
+        """Archived objective values, shape $(N,)$."""
+        return self._buf_f[: self._size]
+
+    def _to_search(self, x: np.ndarray) -> np.ndarray:
+        """Maps positions to the space ESS works in."""
+        out = np.array(x, dtype=float)
+        if np.any(self.log_dims):
+            out[..., self.log_dims] = np.log(out[..., self.log_dims])
+        return out
+
+    def _from_search(self, x: np.ndarray) -> np.ndarray:
+        """Maps positions back from the space ESS works in."""
+        out = np.array(x, dtype=float)
+        if np.any(self.log_dims):
+            out[..., self.log_dims] = np.exp(out[..., self.log_dims])
+        return out
+
+    def _archive(self, population: np.ndarray, scores: np.ndarray) -> None:
+        """Adds rows not seen before to the amortized doubling archive."""
+        rows = []
+        keys = []
+        for i in range(population.shape[0]):
+            key = population[i].tobytes()
+            if key not in self._seen:
+                self._seen.add(key)
+                rows.append(i)
+                keys.append(key)
+        if not rows:
+            return
+        del keys
+        positions = self._to_search(population[rows])[:, self.free]
+        new_count = len(rows)
+        needed = self._size + new_count
+        if needed > self._cap:
+            new_cap = max(self._cap * 2, needed)
+            new_x = np.empty((new_cap, self._n_free), dtype=float)
+            new_f = np.empty(new_cap, dtype=float)
+            new_x[: self._size] = self._buf_x[: self._size]
+            new_f[: self._size] = self._buf_f[: self._size]
+            self._buf_x = new_x
+            self._buf_f = new_f
+            self._cap = new_cap
+        end = self._size + new_count
+        self._buf_x[self._size : end] = positions
+        self._buf_f[self._size : end] = scores[rows]
+        self._size = end
+
+    def _update_trajectory(self, population: np.ndarray, scores: np.ndarray) -> None:
+        """Updates generic progress (stagnation) and normalized spread signals."""
+        finite = np.isfinite(scores)
+        if finite.any():
+            current_best = float(np.min(scores[finite]))
+            tol = self.min_delta * max(1.0, abs(self._best_score)) if np.isfinite(self._best_score) else 0.0
+            if current_best < self._best_score - tol:
+                self._best_score = current_best
+                self.stagnation = 0
+            else:
+                self.stagnation += 1
+        else:
+            self.stagnation += 1
+
+        if self._n_free > 0 and population.shape[0] > 1:
+            pos_free = self._to_search(population)[:, self.free]
+            self.pop_spread = float(np.mean(np.std(pos_free, axis=0) / self._free_width))
+        else:
+            self.pop_spread = 0.0
+
+    def _toroidal_lp(self, unit: np.ndarray, ref: np.ndarray) -> np.ndarray:
+        """Unrooted toroidal $L^p$ distance from every row of `unit` to `ref`."""
+        gap = np.abs(unit - ref)
+        tor = np.minimum(gap, 1.0 - gap)
+        if self.p == 1.0:
+            return np.sum(tor, axis=1)
+        return np.sum(tor**self.p, axis=1)
+
+    def _anchor_budget(self, n: int) -> int:
+        """Effective number of anchors for an archive of size `n`."""
+        if self.anchors is not None:
+            return min(n, self.anchors)
+        auto = max(64, min(256, 4 * max(1, self._n_free)))
+        return min(n, auto)
+
+    def _sample_anchors(self, scores: np.ndarray) -> np.ndarray:
+        """Stratified hybrid anchor sampler for high-dimensional ESS.
+
+        Balances two competing goals when the archive grows large:
+        1. **Fitness-field anchors** (`elite_ratio` of the budget): thinned
+           by toroidal $L^p$ farthest-point sampling inside the top-ranked
+           pool starting at the global best. Keeps well-spaced support across
+           promising regions so ESS's `InverseDistance` terrain retains high
+           leave-one-out `trust`, without packing converged duplicates.
+        2. **Coverage / repulsion anchors** (the remainder): toroidal $L^p$
+           farthest-point sampling over the rest of the archive (subsampled
+           to at most $4m$ candidates when $N \\gg m$ so cost stays $O(m^2 D)$).
+           Prevents over-saturating converged zones with repulsion while
+           preserving global coverage.
+        """
+        n = scores.size
+        m = self._anchor_budget(n)
+        if n <= m:
+            return np.arange(n)
+
+        ax = self.archive_x
+        unit = np.mod((ax - self._free_bounds[:, 0]) / self._free_width, 1.0)
+        chosen = np.empty(m, dtype=int)
+
+        # Stage 1: thinned elite anchors for fitness-field estimation.
+        m_elite = 1 if self.elite_ratio == 0.0 else min(m - 1, max(1, round(self.elite_ratio * m)))
+        chosen[0] = int(np.argmin(scores))
+        if m_elite > 1:
+            elite_pool_size = min(n, max(m_elite, min(3 * m_elite, max(m_elite, n // 4))))
+            elite_pool = np.argpartition(scores, elite_pool_size - 1)[:elite_pool_size]
+            elite_unit = unit[elite_pool]
+            dist_e = self._toroidal_lp(elite_unit, unit[chosen[0]])
+            for i in range(1, m_elite):
+                pick_local = int(np.argmax(dist_e))
+                chosen[i] = int(elite_pool[pick_local])
+                dist_e = np.minimum(dist_e, self._toroidal_lp(elite_unit, unit[chosen[i]]))
+
+        # Stage 2: farthest-point coverage anchors over the rest of the archive.
+        if m_elite < m:
+            max_pool = max(1024, 8 * m)
+            if n > max_pool:
+                cand_idx = self.rng.choice(n, size=max_pool, replace=False)
+            else:
+                cand_idx = np.arange(n)
+            cand_unit = unit[cand_idx]
+            dist_c = self._toroidal_lp(cand_unit, unit[chosen[0]])
+            for j in range(1, m_elite):
+                dist_c = np.minimum(dist_c, self._toroidal_lp(cand_unit, unit[chosen[j]]))
+            # Mask out any already-chosen elite indices present in cand_idx.
+            chosen_set = set(chosen[:m_elite].tolist())
+            for pos_idx, orig_idx in enumerate(cand_idx):
+                if int(orig_idx) in chosen_set:
+                    dist_c[pos_idx] = -1.0
+            for i in range(m_elite, m):
+                pick_local = int(np.argmax(dist_c))
+                chosen[i] = int(cand_idx[pick_local])
+                dist_c[pick_local] = -1.0
+                dist_c = np.minimum(dist_c, self._toroidal_lp(cand_unit, unit[chosen[i]]))
+
+        return chosen
+
+    def _effective_fitness_weight(self) -> float:
+        """Scales `fitness_weight` down when population spread has collapsed."""
+        if not self.adaptive_weight or self.fitness_weight == 0.0:
+            return self.fitness_weight
+        # Below 5% normalized spread the swarm is trapped in a narrow basin;
+        # ramp guidance down so ESS can escape rather than hugging the trap.
+        return self.fitness_weight * min(1.0, self.pop_spread / 0.05)
+
+    def _should_trigger(self, epoch: int) -> bool:
+        """Decides whether to fire a mutation event at `epoch`."""
+        if epoch < self.warmup:
+            return False
+        if epoch - self._last_event_epoch < self.cooldown:
+            return False
+        if self.trigger == "stagnation":
+            return self.stagnation >= self.patience
+        return bool(self.rng.random() < self.probability)
+
+    def _candidates(self, population: np.ndarray, n_new: int) -> np.ndarray:
+        """Asks ESS for `n_new` points away from the archive, guided by its terrain."""
+        af = self.archive_f
+        finite = np.isfinite(af)
+        if not finite.any():
+            clean = np.zeros_like(af)
+            has_fitness = False
+        else:
+            worst = float(af[finite].max())
+            # A failed evaluation takes the worst finite score: ranks reach ESS.
+            clean = np.where(finite, af, worst)
+            has_fitness = True
+
+        keep = self._sample_anchors(clean)
+        eff_weight = self._effective_fitness_weight()
+        stats: dict = {}
+        placed = ess.esa(
+            self.archive_x[keep],
+            self._free_bounds,
+            fitness=clean[keep] if has_fitness else None,
+            n=n_new,
+            p=self.p,
+            fitness_weight=eff_weight,
+            search_mode=self.search_mode,  # type: ignore[reportArgumentType]
+            radius=self.radius,
+            radius_target=self.radius_target,
+            init_pool=self.k_cand,
+            seed=self.rng,
+            stats=stats,
+        )
+        self.last_stats = stats
+
+        # Fixed parameters take the value the population holds.
+        positions = np.repeat(self._to_search(population[:1]), n_new, axis=0)
+        positions[:, self.free] = placed
+        return np.clip(
+            self._from_search(positions), self.bounds[:, 0], self.bounds[:, 1]
+        )
+
+    def __call__(
+        self, epoch: int, fitness: np.ndarray, population: np.ndarray
+    ) -> np.ndarray | None:
+        """
+        Archives the population and, at an event, replaces its worst members.
+
+        Returns:
+            np.ndarray | None: The edited population at an event, else `None`.
+            The optimizer evaluates the replaced members.
+        """
+        scores = np.asarray(fitness, dtype=float)
+        self._archive(population, scores)
+        self._update_trajectory(population, scores)
+
+        if not self._should_trigger(epoch):
+            return None
+        if self._n_free == 0:
+            return None
+        n_pop = population.shape[0]
+        n_new = min(max(1, round(self.fraction * n_pop)), n_pop - 1)
+        if n_new < 1 or self._size < 2:
+            return None
+
+        # A failed member (NaN) sorts as the worst, so it is replaced first.
+        member = np.where(np.isfinite(scores), scores, np.inf)
+        worst = np.argsort(-member, kind="stable")[:n_new]
+        edited = population.copy()
+        edited[worst] = self._candidates(population, n_new)
+        self.events += 1
+        self.replaced += n_new
+        self._last_event_epoch = epoch
+        self.stagnation = 0
+        return edited
