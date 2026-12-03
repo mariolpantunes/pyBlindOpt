@@ -26,6 +26,7 @@ import unittest
 
 import numpy as np
 
+import pyBlindOpt.aca as aca
 import pyBlindOpt.cs as cs
 import pyBlindOpt.de as de
 import pyBlindOpt.egwo as egwo
@@ -61,6 +62,7 @@ class _Recorder:
 #: Every optimizer that evaluates whole populations. `cs` is excluded and
 #: tested separately -- see the module docstring.
 OPTIMIZERS = {
+    "aca": aca.andean_condor_algorithm,
     "de": de.differential_evolution,
     "ga": ga.genetic_algorithm,
     "pso": pso.particle_swarm_optimization,

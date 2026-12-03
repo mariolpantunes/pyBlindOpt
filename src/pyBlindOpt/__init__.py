@@ -1,7 +1,7 @@
 """
 pyBlindOpt is a library that implements several derivative-free optimization algorithms (including genetic and evolutionary methods).
 
-Currently, it implements thirteen different algorithms:
+Currently, it implements fourteen different algorithms:
 
 1.  **Random Search (RS):** A baseline optimization method that iteratively generates candidate solutions from the search space according to a specified probability distribution (usually uniform) and records the best solution found.
 2.  **Hill Climbing (HC):** A local search algorithm that starts with an arbitrary solution and attempts to find a better one by making incremental changes (Greedy approach).
@@ -16,6 +16,7 @@ Currently, it implements thirteen different algorithms:
 11. **Harris Hawks Optimization (HHO):** Mimics the cooperative hunting behavior of Harris' hawks, featuring distinct exploration and exploitation phases controlled by the prey's escaping energy.
 12. **Cuckoo Search (CS):** Based on the brood parasitism of cuckoos, utilizing Lévy flights for global exploration and nest abandonment for local optima avoidance.
 13. **Honey Badger Algorithm (HBA):** Mimics the intelligent foraging behavior of honey badgers, switching between digging (using smell intensity) and following honeyguides.
+14. **Andean Condor Algorithm (ACA):** Alternates between multiscale coordinate intensification and half-vector uniform exploration using rank-based status assignment with stochastic inversion and greedy acceptance.
 
 All algorithms take advantage of the joblib library to parallelize objective function evaluations and cache results for improved performance.
 
@@ -44,6 +45,7 @@ import pyBlindOpt.functions as functions
 import pyBlindOpt.init as init
 import pyBlindOpt.utils as utils
 from pyBlindOpt.abc_opt import ArtificialBeeColony, artificial_bee_colony
+from pyBlindOpt.aca import AndeanCondorAlgorithm, andean_condor_algorithm
 from pyBlindOpt.cs import CuckooSearch, cuckoo_search
 from pyBlindOpt.de import DifferentialEvolution, differential_evolution
 from pyBlindOpt.egwo import EGWO, enhanced_grey_wolf_optimization
@@ -60,6 +62,7 @@ from pyBlindOpt.sa import SimulatedAnnealing, simulated_annealing
 __all__ = [
     "EGWO",
     "GWO",
+    "AndeanCondorAlgorithm",
     "ArtificialBeeColony",
     "CuckooSearch",
     "DifferentialEvolution",
@@ -72,6 +75,7 @@ __all__ = [
     # Algorithms (Classes)
     "RandomSearch",
     "SimulatedAnnealing",
+    "andean_condor_algorithm",
     "artificial_bee_colony",
     "callback",
     "cuckoo_search",

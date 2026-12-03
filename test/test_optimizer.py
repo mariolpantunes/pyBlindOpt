@@ -129,6 +129,7 @@ class TestOptimizerBase(unittest.TestCase):
 #: Every functional entry point in the package, as `(module, function)`.
 ENTRY_POINTS = (
     ("abc_opt", "artificial_bee_colony"),
+    ("aca", "andean_condor_algorithm"),
     ("cs", "cuckoo_search"),
     ("de", "differential_evolution"),
     ("egwo", "enhanced_grey_wolf_optimization"),
