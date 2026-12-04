@@ -14,6 +14,8 @@ import typing
 import ess  # type: ignore[reportMissingImports]
 import numpy as np
 
+import pyBlindOpt.utils as utils
+
 #: Trigger callable deciding whether an action callback should fire at `epoch`.
 Trigger = collections.abc.Callable[[int, np.ndarray, np.ndarray], bool]
 
@@ -377,8 +379,8 @@ class EmptySpaceMutation:
         *,
         fraction: float = 0.2,
         trigger: Trigger | None = None,
-        scope: typing.Literal["global", "envelope", "adaptive"] = "adaptive",
-        envelope_pad: float = 0.5,
+        scope: typing.Literal["global", "envelope", "adaptive"] = "envelope",
+        envelope_pad: float = 0.25,
         accept: typing.Literal["always", "better"] = "better",
         full_batch: bool = False,
         fitness_weight: float = 0.5,
@@ -524,6 +526,8 @@ class EmptySpaceMutation:
         self.events = 0
         self.replaced = 0
         self.last_stats: dict | None = None
+        self._last_event_best = np.inf
+        self._failed_envelope_events = 0
 
     @property
     def archive_x(self) -> np.ndarray:
@@ -586,14 +590,6 @@ class EmptySpaceMutation:
         else:
             self.pop_spread = 0.0
 
-    def _toroidal_lp(self, unit: np.ndarray, ref: np.ndarray) -> np.ndarray:
-        """Unrooted toroidal $L^p$ distance from every row of `unit` to `ref`."""
-        gap = np.abs(unit - ref)
-        tor = np.minimum(gap, 1.0 - gap)
-        if self.p == 1.0:
-            return np.sum(tor, axis=1)
-        return np.sum(tor**self.p, axis=1)
-
     def _anchor_budget(self, n: int) -> int:
         """Effective number of anchors for an archive of size `n`."""
         if self.anchors is not None:
@@ -610,48 +606,16 @@ class EmptySpaceMutation:
         """Stratified hybrid anchor sampler for high-dimensional ESS."""
         ax = self.archive_x if points is None else points
         sb = self._free_bounds if box is None else box
-        width = sb[:, 1] - sb[:, 0]
-        n = scores.size
-        m = self._anchor_budget(n)
-        if n <= m:
-            return np.arange(n)
-
-        unit = np.mod((ax - sb[:, 0]) / width, 1.0)
-        chosen = np.empty(m, dtype=int)
-
-        # Stage 1: thinned elite anchors for fitness-field estimation.
-        m_elite = 1 if self.elite_ratio == 0.0 else min(m - 1, max(1, round(self.elite_ratio * m)))
-        chosen[0] = int(np.argmin(scores))
-        if m_elite > 1:
-            elite_pool_size = min(n, max(m_elite, min(3 * m_elite, max(m_elite, n // 4))))
-            elite_pool = np.argpartition(scores, elite_pool_size - 1)[:elite_pool_size]
-            elite_unit = unit[elite_pool]
-            dist_e = self._toroidal_lp(elite_unit, unit[chosen[0]])
-            for i in range(1, m_elite):
-                pick_local = int(np.argmax(dist_e))
-                chosen[i] = int(elite_pool[pick_local])
-                dist_e = np.minimum(dist_e, self._toroidal_lp(elite_unit, unit[chosen[i]]))
-
-        # Stage 2: farthest-point coverage anchors over the rest of the archive.
-        if m_elite < m:
-            max_pool = max(1024, 8 * m)
-            if n > max_pool:
-                cand_idx = self.rng.choice(n, size=max_pool, replace=False)
-            else:
-                cand_idx = np.arange(n)
-            cand_unit = unit[cand_idx]
-            dist_c = self._toroidal_lp(cand_unit, unit[chosen[0]])
-            for j in range(1, m_elite):
-                dist_c = np.minimum(dist_c, self._toroidal_lp(cand_unit, unit[chosen[j]]))
-            # Mask out any already-chosen elite indices present in cand_idx.
-            dist_c[np.isin(cand_idx, chosen[:m_elite])] = -1.0
-            for i in range(m_elite, m):
-                pick_local = int(np.argmax(dist_c))
-                chosen[i] = int(cand_idx[pick_local])
-                dist_c[pick_local] = -1.0
-                dist_c = np.minimum(dist_c, self._toroidal_lp(cand_unit, unit[chosen[i]]))
-
-        return chosen
+        m = self._anchor_budget(scores.size)
+        return utils.select_anchors(
+            ax,
+            scores,
+            sb,
+            max_anchors=max(2, m),
+            elite_ratio=self.elite_ratio,
+            p=self.p,
+            rng=self.rng,
+        )
 
     def _effective_fitness_weight(self) -> float:
         """Scales `fitness_weight` down when population spread has collapsed."""
@@ -664,7 +628,7 @@ class EmptySpaceMutation:
     def _active_box(self, population: np.ndarray) -> np.ndarray:
         """Returns the search-space box (free dims) for ESS placement."""
         use_envelope = self.scope == "envelope" or (
-            self.scope == "adaptive" and self.pop_spread >= 0.05
+            self.scope == "adaptive" and self._failed_envelope_events < 2
         )
         if not use_envelope:
             return self._free_bounds
@@ -753,6 +717,22 @@ class EmptySpaceMutation:
         n_new = min(max(1, round(self.fraction * n_pop)), n_pop - 1)
         if n_new < 1 or self._size < 2:
             return None
+
+        # Track whether the previous adaptive event improved the best finite score.
+        if self.scope == "adaptive" and self.events > 0:
+            finite_s = scores[np.isfinite(scores)]
+            cur_best = float(np.min(finite_s)) if finite_s.size else np.inf
+            tol = 1e-9 * max(1.0, abs(self._last_event_best)) if np.isfinite(self._last_event_best) else 0.0
+            if cur_best < self._last_event_best - tol:
+                self._failed_envelope_events = 0
+            elif self._failed_envelope_events >= 2:
+                # Just ran a global escape; reset back to envelope.
+                self._failed_envelope_events = 0
+            else:
+                self._failed_envelope_events += 1
+        finite_now = scores[np.isfinite(scores)]
+        if finite_now.size:
+            self._last_event_best = min(self._last_event_best, float(np.min(finite_now)))
 
         # A failed member (NaN) sorts as the worst, so it is replaced first.
         member = np.where(np.isfinite(scores), scores, np.inf)

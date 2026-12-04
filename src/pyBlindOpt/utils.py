@@ -1125,3 +1125,108 @@ def select_population(
     return population[
         select_indices(population, scores, n_pop, selection, diversity_weight, rng)
     ]
+
+
+def _toroidal_lp(unit: np.ndarray, ref: np.ndarray, p: float) -> np.ndarray:
+    """Unrooted toroidal $L^p$ distance from every row of `unit` to `ref`."""
+    gap = np.abs(unit - ref)
+    tor = np.minimum(gap, 1.0 - gap)
+    if p == 1.0:
+        return np.sum(tor, axis=1)
+    return np.sum(tor**p, axis=1)
+
+
+def select_anchors(
+    points: np.ndarray,
+    scores: np.ndarray,
+    bounds: np.ndarray,
+    max_anchors: int,
+    *,
+    elite_ratio: float = 0.5,
+    p: float = 1.0,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """Stratified hybrid anchor selector for ESS (thinned elites + toroidal FPS).
+
+    Reduces a potentially clustered anchor pool (such as `P_0 u P_qobl` in
+    `oblesa` or a growing search archive in `EmptySpaceMutation`) to at most
+    `max_anchors` spatially balanced points, preventing over-repulsion from
+    dense clusters while preserving high-fitness anchors for the ESS terrain.
+
+    Args:
+        points: Candidate anchor coordinates, shape ``(N, D)``.
+        scores: Objective values for `points` (lower is better), shape ``(N,)``.
+            Non-finite values are treated as worst finite (or zero if all non-finite).
+        bounds: Box bounds for `points`, shape ``(D, 2)``.
+        max_anchors: Maximum number of anchor indices to return (``>= 2``).
+        elite_ratio: Fraction of anchors allocated to thinned top-scoring points,
+            in ``[0, 1)``.
+        p: Exponent of the toroidal $L^p$ distance in ``(0, 1]``.
+        rng: Random number generator used when subsampling large pools.
+
+    Returns:
+        np.ndarray: Integer indices into `points`, shape ``(min(N, max_anchors),)``.
+    """
+    if max_anchors < 2:
+        raise ValueError(f"max_anchors must be at least 2, got {max_anchors}")
+    if not 0.0 <= elite_ratio < 1.0:
+        raise ValueError(f"elite_ratio must be in [0, 1), got {elite_ratio}")
+    if not 0.0 < p <= 1.0:
+        raise ValueError(f"p must be in (0, 1], got {p}")
+
+    pts = np.asarray(points, dtype=float)
+    n = pts.shape[0]
+    m = min(n, int(max_anchors))
+    if n <= m:
+        return np.arange(n, dtype=int)
+
+    sc = np.asarray(scores, dtype=float).ravel()
+    finite = np.isfinite(sc)
+    if not finite.any():
+        clean = np.zeros(n, dtype=float)
+    elif not finite.all():
+        clean = np.where(finite, sc, float(sc[finite].max()))
+    else:
+        clean = sc
+
+    b = np.asarray(bounds, dtype=float)
+    width = b[:, 1] - b[:, 0]
+    free = width > 0.0
+    if not np.any(free):
+        return np.arange(m, dtype=int)
+    unit = np.mod((pts[:, free] - b[free, 0]) / width[free], 1.0)
+    chosen = np.empty(m, dtype=int)
+
+    # Stage 1: thinned elite anchors for fitness-field estimation.
+    m_elite = 1 if elite_ratio == 0.0 else min(m - 1, max(1, round(elite_ratio * m)))
+    chosen[0] = int(np.argmin(clean))
+    if m_elite > 1:
+        elite_pool_size = min(n, max(m_elite, min(3 * m_elite, max(m_elite, n // 4))))
+        elite_pool = np.argpartition(clean, elite_pool_size - 1)[:elite_pool_size]
+        elite_unit = unit[elite_pool]
+        dist_e = _toroidal_lp(elite_unit, unit[chosen[0]], p)
+        for i in range(1, m_elite):
+            pick_local = int(np.argmax(dist_e))
+            chosen[i] = int(elite_pool[pick_local])
+            dist_e = np.minimum(dist_e, _toroidal_lp(elite_unit, unit[chosen[i]], p))
+
+    # Stage 2: farthest-point coverage anchors over the rest of the pool.
+    if m_elite < m:
+        max_pool = max(1024, 8 * m)
+        if n > max_pool:
+            gen = np.random.default_rng() if rng is None else rng
+            cand_idx = gen.choice(n, size=max_pool, replace=False)
+        else:
+            cand_idx = np.arange(n)
+        cand_unit = unit[cand_idx]
+        dist_c = _toroidal_lp(cand_unit, unit[chosen[0]], p)
+        for j in range(1, m_elite):
+            dist_c = np.minimum(dist_c, _toroidal_lp(cand_unit, unit[chosen[j]], p))
+        dist_c[np.isin(cand_idx, chosen[:m_elite])] = -1.0
+        for i in range(m_elite, m):
+            pick_local = int(np.argmax(dist_c))
+            chosen[i] = int(cand_idx[pick_local])
+            dist_c[pick_local] = -1.0
+            dist_c = np.minimum(dist_c, _toroidal_lp(cand_unit, unit[chosen[i]], p))
+
+    return chosen

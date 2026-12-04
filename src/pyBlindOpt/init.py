@@ -275,6 +275,8 @@ def _ess_engine(
     radius: float | None = None,
     radius_target: int | None = None,
     k_cand: int = 64,
+    anchors: int | None = None,
+    elite_ratio: float = 0.5,
     **ignored,
 ) -> np.ndarray:
     """The EmptySpaceSearch relaxation, behind this module's engine contract.
@@ -324,6 +326,21 @@ def _ess_engine(
         elif not finite.all():
             fitness = np.where(finite, fitness, fitness[finite].max())
 
+    if anchors is not None and samples.shape[0] > anchors:
+        score_arr = np.zeros(samples.shape[0], dtype=float) if fitness is None else fitness
+        keep = utils.select_anchors(
+            samples,
+            score_arr,
+            bounds,
+            max_anchors=anchors,
+            elite_ratio=elite_ratio,
+            p=p,
+            rng=seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed),
+        )
+        samples = samples[keep]
+        if fitness is not None:
+            fitness = fitness[keep]
+
     return ess.esa(samples, bounds, n=n, seed=seed, fitness=fitness,
                    fitness_weight=fitness_weight, p=p,
                    search_mode=search_mode, radius=radius,  # type: ignore[reportArgumentType]
@@ -332,7 +349,7 @@ def _ess_engine(
 
 _ess_engine.accepts = frozenset(  # type: ignore[reportFunctionMemberAccess]
     {"scores", "k_cand", "fitness_weight", "p", "search_mode", "radius",
-     "radius_target"})
+     "radius_target", "anchors", "elite_ratio"})
 
 
 def uniform_engine(
@@ -434,6 +451,8 @@ def oblesa(
     search_mode: str = "auto",
     radius: float | None = None,
     radius_target: int | None = None,
+    anchors: int | None = None,
+    elite_ratio: float = 0.5,
     engine: collections.abc.Callable | None = None,
     diversity_weight: float = 0.25,
 ) -> np.ndarray:
@@ -634,6 +653,10 @@ def oblesa(
         )
     if k_cand < 1:
         raise ValueError(f"k_cand must be >= 1, got {k_cand}")
+    if anchors is not None and anchors < 2:
+        raise ValueError(f"anchors must be >= 2, got {anchors}")
+    if not 0.0 <= elite_ratio < 1.0:
+        raise ValueError(f"elite_ratio must be in [0, 1), got {elite_ratio}")
     probe = _ess_engine if engine is None else engine
 
     ran_pop, n_pop = _parse_population_arg(population, n_pop, bounds, rng)
@@ -688,7 +711,8 @@ def oblesa(
         eng_kw["lam"] = force_weight
     # The rest pass through under their own names.
     for name, value in (("p", p), ("search_mode", search_mode),
-                        ("radius", radius), ("radius_target", radius_target)):
+                        ("radius", radius), ("radius_target", radius_target),
+                        ("anchors", anchors), ("elite_ratio", elite_ratio)):
         if name in accepts:
             eng_kw[name] = value
 

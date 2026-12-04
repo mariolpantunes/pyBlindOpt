@@ -54,6 +54,8 @@ oblesa(
     search_mode: str = "auto",
     radius: float | None = None,
     radius_target: int | None = None,
+    anchors: int | None = None,
+    elite_ratio: float = 0.5,
     engine: Callable | None = None,
     diversity_weight: float = 0.25,
 ) -> np.ndarray
@@ -121,8 +123,8 @@ EmptySpaceMutation(
     *,
     fraction: float = 0.2,
     trigger: Trigger | None = None,
-    scope: Literal["global", "envelope", "adaptive"] = "adaptive",
-    envelope_pad: float = 0.5,
+    scope: Literal["global", "envelope", "adaptive"] = "envelope",
+    envelope_pad: float = 0.25,
     accept: Literal["always", "better"] = "better",
     full_batch: bool = False,
     fitness_weight: float = 0.5,
@@ -142,12 +144,14 @@ EmptySpaceMutation(
 - **Decoupled Trigger:** Defaults to `StagnationTrigger(patience=10, min_delta=1e-6, warmup=1, cooldown=5)`.
 - **Placement Scope (`scope`):**
   - `'global'`: full domain `bounds`.
-  - `'envelope'`: expanded bounding box (`envelope_pad * span`) around the current population
-    in free search coordinates, keeping probes compatible with contracting optimizers (JADE/SHADE).
-  - `'adaptive'` (default): uses `'envelope'` while `pop_spread >= 0.05`, switching to `'global'`
-    when the swarm collapses into a tight local trap.
-- **Amortized Archive & Stratified Anchor Sampler:** Same $O(1)$-amortized doubling buffer and
-  two-stage hybrid anchor sampler (`elite_ratio=0.5` thinned elites + toroidal $L^p$ FPS coverage).
+  - `'envelope'` (default): expanded bounding box (`envelope_pad * span`, default `0.25`) around
+    the current population in free search coordinates, keeping probes compatible with contracting
+    optimizers and unlocking stalled local/swarm searches.
+  - `'adaptive'`: stays in `'envelope'` until 2 consecutive envelope events fail to improve the
+    best score, then performs one `'global'` escape event and resets.
+- **Amortized Archive & Shared Stratified Anchor Sampler (`utils.select_anchors`):** Same
+  $O(1)$-amortized doubling buffer and two-stage hybrid anchor sampler (`elite_ratio=0.5`
+  thinned elites + toroidal $L^p$ FPS coverage), shared with `oblesa` when `anchors` is set.
 
 ### 3.4 Other Built-in Callbacks
 - `EarlyStopping(threshold=0.0) -> bool`: stops when the best non-NaN score is `< threshold` (or all scores are NaN), without `warnings` context overhead.

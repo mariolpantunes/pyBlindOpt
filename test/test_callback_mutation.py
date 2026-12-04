@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from pyBlindOpt import de
+from pyBlindOpt import de, init, utils
 from pyBlindOpt.callback import (
     CallbackResult,
     ClampBounds,
@@ -321,8 +321,51 @@ class TestEmptySpaceMutation(unittest.TestCase):
                 EmptySpaceMutation(bad_bounds)
 
     def test_edge_cases_fixed_tiny_nonfinite_narrow_and_large_archive(self):
-        # Default accept policy is 'better'.
-        self.assertEqual(EmptySpaceMutation(self.bounds).accept, "better")
+        # Default accept policy is 'better', scope is 'envelope', pad is 0.25.
+        default_cb = EmptySpaceMutation(self.bounds)
+        self.assertEqual(default_cb.accept, "better")
+        self.assertEqual(default_cb.scope, "envelope")
+        self.assertEqual(default_cb.envelope_pad, 0.25)
+
+        # Adaptive scope stays in envelope for 2 failed events, escalates to global, then resets.
+        cb_adapt = EmptySpaceMutation(
+            self.bounds,
+            trigger=PeriodicTrigger(interval=1, warmup=0),
+            scope="adaptive",
+            seed=0,
+        )
+        tight_pop = 0.5 + 0.01 * np.random.default_rng(7).standard_normal((12, 3))
+        flat_sc = np.full(12, 10.0)
+        cb_adapt(0, flat_sc, tight_pop)  # event 1 (envelope)
+        self.assertEqual(cb_adapt._failed_envelope_events, 0)
+        cb_adapt(1, flat_sc, tight_pop)  # event 2 -> failed=1 (still envelope)
+        self.assertEqual(cb_adapt._failed_envelope_events, 1)
+        cb_adapt(2, flat_sc, tight_pop)  # event 3 -> failed=2 (global escape)
+        self.assertEqual(cb_adapt._failed_envelope_events, 2)
+        cb_adapt(3, flat_sc, tight_pop)  # event 4 -> resets to 0 (back to envelope)
+        self.assertEqual(cb_adapt._failed_envelope_events, 0)
+        cb_adapt(4, flat_sc - 5.0, tight_pop)  # improvement resets counter
+        self.assertEqual(cb_adapt._failed_envelope_events, 0)
+
+        # Shared utils.select_anchors validation & edge cases + oblesa anchor thinning.
+        for kw in ({"max_anchors": 1}, {"max_anchors": 4, "elite_ratio": 1.0}, {"max_anchors": 4, "p": 0.0}):
+            with self.assertRaises(ValueError):
+                utils.select_anchors(self.pop, self.scores, self.bounds, **kw)  # type: ignore[reportArgumentType]
+        zero_b = np.array([[1.0, 1.0]] * 3)
+        np.testing.assert_array_equal(
+            utils.select_anchors(self.pop, np.full(12, np.nan), zero_b, 4),
+            np.arange(4),
+        )
+        mixed_sc = self.scores.copy()
+        mixed_sc[0] = np.nan
+        self.assertEqual(utils.select_anchors(self.pop, mixed_sc, self.bounds, 5).size, 5)
+        ob_pop = init.oblesa(
+            _sphere, self.bounds, n_pop=8, anchors=8, elite_ratio=0.5, seed=0
+        )
+        self.assertEqual(ob_pop.shape, (8, 3))
+        for bad_ob in ({"anchors": 1}, {"elite_ratio": 1.0}):
+            with self.assertRaises(ValueError):
+                init.oblesa(_sphere, self.bounds, n_pop=8, **bad_ob)  # type: ignore[reportArgumentType]
 
         # All dimensions fixed -> _n_free == 0, pop_spread == 0.0, returns None.
         fixed_bounds = np.array([[0.5, 0.5], [1.0, 1.0]])
