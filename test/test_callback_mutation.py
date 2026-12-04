@@ -1,6 +1,8 @@
 """Tests for the Callback API (`CallbackResult`, triggers) and `EmptySpaceMutation`."""
 
+import dataclasses
 import unittest
+import unittest.mock as mock
 from typing import Any
 
 import numpy as np
@@ -8,11 +10,16 @@ import numpy as np
 from pyBlindOpt import de
 from pyBlindOpt.callback import (
     CallbackResult,
+    ClampBounds,
+    CountEpochs,
+    EarlyStopping,
     EmptySpaceMutation,
+    PatienceStopping,
     PeriodicTrigger,
     ProbabilisticTrigger,
     StagnationTrigger,
 )
+from pyBlindOpt.optimizer import Optimizer
 
 
 def _sphere(x):
@@ -34,9 +41,17 @@ class TestTriggersAndResult(unittest.TestCase):
         self.scores = np.arange(6.0)
 
     def test_callback_result_validation(self):
+        default = CallbackResult()
+        self.assertFalse(default.stop)
+        self.assertIsNone(default.population)
+        self.assertEqual(default.accept, "always")
+        self.assertFalse(default.full_batch)
+
         res = CallbackResult(population=self.pop, accept="better", full_batch=True)
         self.assertEqual(res.accept, "better")
         self.assertTrue(res.full_batch)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            res.stop = True  # type: ignore[misc]
         with self.assertRaises(ValueError):
             CallbackResult(accept="invalid")  # type: ignore[reportArgumentType]
 
@@ -70,6 +85,87 @@ class TestTriggersAndResult(unittest.TestCase):
         for kw in ({"patience": 0}, {"min_delta": -1.0}, {"warmup": -1}, {"cooldown": -1}):
             with self.assertRaises(ValueError):
                 StagnationTrigger(**kw)  # type: ignore[reportArgumentType]
+
+    def test_stagnation_trigger_all_nonfinite(self):
+        trig = StagnationTrigger(patience=2, warmup=0, cooldown=1)
+        nan_scores = np.full(6, np.nan)
+        self.assertFalse(trig(0, nan_scores, self.pop))
+        self.assertTrue(trig(1, nan_scores, self.pop))
+
+
+class TestBuiltinCallbacks(unittest.TestCase):
+    def setUp(self):
+        self.bounds = np.array([[-1.0, 1.0], [0.0, 2.0]])
+        self.pop = np.array([[0.0, 1.0], [0.5, 0.5], [-0.5, 1.5]])
+
+    def test_early_stopping_edge_cases(self):
+        cb = EarlyStopping(threshold=0.5)
+        self.assertFalse(cb(0, np.array([0.5, 1.0, np.nan]), self.pop))
+        self.assertEqual(cb.epoch, 0)
+        self.assertTrue(cb(1, np.array([0.49, np.nan, 2.0]), self.pop))
+        self.assertEqual(cb.epoch, 1)
+        # All NaN stops immediately without emitting RuntimeWarning.
+        self.assertTrue(cb(2, np.full(3, np.nan), self.pop))
+        self.assertTrue(EarlyStopping(threshold=-1.0)(3, np.array([-np.inf, 0.0]), self.pop))
+
+    def test_patience_stopping_edge_cases(self):
+        cb = PatienceStopping(patience=2, min_delta=0.1, percentage=True)
+        self.assertFalse(cb(0, np.array([10.0, 20.0]), self.pop))
+        # 5% improvement is below 10% threshold -> wait=1
+        self.assertFalse(cb(1, np.array([9.5, 20.0]), self.pop))
+        # 20% improvement resets wait=0
+        self.assertFalse(cb(2, np.array([8.0, 20.0]), self.pop))
+        self.assertEqual(cb.wait, 0)
+        # All-NaN epochs count as stagnation until patience is exhausted.
+        self.assertFalse(cb(3, np.full(2, np.nan), self.pop))
+        self.assertTrue(cb(4, np.full(2, np.nan), self.pop))
+
+        # Negative best_score with percentage=True and -inf guard.
+        neg = PatienceStopping(patience=2, min_delta=0.1, percentage=True)
+        self.assertFalse(neg(0, np.array([-10.0]), self.pop))
+        self.assertFalse(neg(1, np.array([-10.5]), self.pop))  # needs < -11.0
+        self.assertFalse(neg(2, np.array([-11.5]), self.pop))  # resets wait
+        self.assertEqual(neg.wait, 0)
+        inf_cb = PatienceStopping(patience=1, min_delta=0.0, percentage=True)
+        self.assertFalse(inf_cb(0, np.array([-np.inf]), self.pop))
+        self.assertTrue(inf_cb(1, np.array([-np.inf]), self.pop))
+
+        for kw in ({"patience": 0}, {"min_delta": -0.1}):
+            with self.assertRaises(ValueError):
+                PatienceStopping(**kw)  # type: ignore[reportArgumentType]
+
+    def test_count_epochs(self):
+        counter = CountEpochs()
+        self.assertEqual(counter.epoch, 0)
+        self.assertIsNone(counter(0, np.zeros(3), self.pop))
+        self.assertEqual(counter.epoch, 1)
+        self.assertIsNone(counter(4, np.zeros(3), self.pop))
+        self.assertEqual(counter.epoch, 5)
+
+    def test_clamp_bounds_fast_path_trigger_and_result(self):
+        cb = ClampBounds(self.bounds, full_batch=True)
+        # Already feasible -> returns None (no allocation).
+        self.assertIsNone(cb(0, np.zeros(3), self.pop))
+
+        oob = self.pop.copy()
+        oob[0, 0] = -5.0
+        oob[2, 1] = 9.0
+        res = cb(1, np.zeros(3), oob)
+        self.assertIsInstance(res, CallbackResult)
+        assert res is not None and res.population is not None
+        self.assertEqual(res.accept, "always")
+        self.assertTrue(res.full_batch)
+        self.assertEqual(res.population[0, 0], -1.0)
+        self.assertEqual(res.population[2, 1], 2.0)
+
+        # Trigger-gated ClampBounds skips when trigger is False.
+        gated = ClampBounds(self.bounds, trigger=PeriodicTrigger(interval=2, warmup=1))
+        self.assertIsNone(gated(0, np.zeros(3), oob))
+        self.assertIsNotNone(gated(1, np.zeros(3), oob))
+
+        for bad in (np.array([0.0, 1.0]), np.array([[0.0, 1.0, 2.0]]), np.array([[2.0, 1.0]])):
+            with self.assertRaises(ValueError):
+                ClampBounds(bad)
 
 
 class TestEmptySpaceMutation(unittest.TestCase):
@@ -209,12 +305,76 @@ class TestEmptySpaceMutation(unittest.TestCase):
             {"elite_ratio": 1.0},
             {"p": 0.0},
             {"p": 1.5},
+            {"search_mode": "invalid"},
+            {"radius": 0.0},
+            {"radius": 1.5},
+            {"radius_target": 0},
             {"k_cand": 0},
             {"log_dims": np.array([True, False, False])},
+            {"log_dims": np.array([True, False])},
         ]
         for kw in bad:
             with self.assertRaises(ValueError):
                 EmptySpaceMutation(np.array([[-1.0, 1.0]] * 3), **kw)
+        for bad_bounds in (np.array([0.0, 1.0]), np.array([[2.0, 1.0]])):
+            with self.assertRaises(ValueError):
+                EmptySpaceMutation(bad_bounds)
+
+    def test_edge_cases_fixed_tiny_nonfinite_narrow_and_large_archive(self):
+        # Default accept policy is 'better'.
+        self.assertEqual(EmptySpaceMutation(self.bounds).accept, "better")
+
+        # All dimensions fixed -> _n_free == 0, pop_spread == 0.0, returns None.
+        fixed_bounds = np.array([[0.5, 0.5], [1.0, 1.0]])
+        fixed_pop = np.tile([0.5, 1.0], (4, 1))
+        cb_fixed = self._cb(bounds=fixed_bounds)
+        self.assertIsNone(cb_fixed(0, np.arange(4.0), fixed_pop))
+        self.assertEqual(cb_fixed.pop_spread, 0.0)
+
+        # Single-row population -> n_new < 1, returns None.
+        cb_one = self._cb()
+        self.assertIsNone(cb_one(0, np.array([1.0]), self.pop[:1]))
+        self.assertEqual(cb_one.pop_spread, 0.0)
+
+        # All identical rows -> archive _size < 2, returns None.
+        cb_dup = self._cb()
+        dup_pop = np.repeat(self.pop[:1], 5, axis=0)
+        self.assertIsNone(cb_dup(0, np.ones(5), dup_pop))
+
+        # All non-finite scores -> still places candidates with fitness=None.
+        cb_nan = self._cb(fraction=0.25)
+        out_nan = _edited(cb_nan(0, np.full(12, np.nan), self.pop))
+        self.assertEqual(out_nan.shape, self.pop.shape)
+        self.assertTrue(np.all(np.isfinite(out_nan)))
+
+        # Narrow envelope fallback + <2 archive points inside envelope fallback.
+        cb_env = self._cb(fraction=0.25, scope="envelope", envelope_pad=0.0)
+        # Seed archive far away from 0.5, then collapse population onto 0.5.
+        far = np.full((4, 3), 0.1) + 1e-3 * np.arange(4)[:, None]
+        cb_env._archive(far, np.ones(4))
+        tight = np.full((6, 3), 0.5)
+        tight[0, 0] = 0.5 + 1e-15
+        box = cb_env._active_box(tight)
+        np.testing.assert_array_equal(box[1], cb_env._free_bounds[1])
+        # Directly check _candidates fallback when <2 archived rows lie in envelope.
+        cb_env2 = self._cb(fraction=0.25, scope="envelope", envelope_pad=0.0)
+        cb_env2._archive(far, np.ones(4))
+        near = np.full((6, 3), 0.9) + 1e-4 * np.arange(6)[:, None]
+        cand = cb_env2._candidates(near, np.arange(6.0), 2)
+        self.assertEqual(cand.shape, (2, 3))
+
+        # Large archive (n > max_pool=1024) exercises random candidate subsampling.
+        rng = np.random.default_rng(9)
+        big_pop = rng.uniform(0.0, 1.0, (1100, 3))
+        cb_big = self._cb(
+            trigger=PeriodicTrigger(interval=100, warmup=100),
+            anchors=20,
+            elite_ratio=0.3,
+        )
+        cb_big(0, _sphere(big_pop), big_pop)
+        idx = cb_big._sample_anchors(cb_big.archive_f)
+        self.assertEqual(idx.size, 20)
+        self.assertEqual(len(set(idx.tolist())), 20)
 
     def test_full_batch_preserves_n_pop_contract(self):
         batches: list[int] = []
@@ -278,6 +438,110 @@ class TestEmptySpaceMutation(unittest.TestCase):
                 self.assertTrue(np.isfinite(score))
                 self.assertGreater(cb.events, 0)
                 self.assertGreater(len(cb.archive_f), 16)
+
+
+class _DummyOptimizer(Optimizer):
+    def _generate_offspring(self, epoch: int) -> np.ndarray:
+        del epoch
+        return self.pop.copy()
+
+    def _selection(self, offspring: np.ndarray, offspring_scores: np.ndarray):
+        self.pop = offspring
+        self.scores = offspring_scores
+
+    def _update_best(self, epoch: int):
+        del epoch
+        finite = np.isfinite(self.scores)
+        if np.any(finite):
+            idx = int(np.flatnonzero(finite)[np.argmin(self.scores[finite])])
+            if self.scores[idx] < self.best_score:
+                self.best_score = float(self.scores[idx])
+                self.best_pos = self.pop[idx].copy()
+
+
+class TestOptimizerCallbackProtocol(unittest.TestCase):
+    def setUp(self):
+        self.bounds = np.array([[-5.0, 5.0], [-5.0, 5.0]])
+        self.init_pop = np.array([[2.0, 2.0], [3.0, 3.0], [4.0, 4.0], [5.0, 5.0]])
+
+    def test_shape_mismatch_raises(self):
+        def bad_cb(epoch, scores, pop):
+            del epoch, scores, pop
+            return CallbackResult(population=np.zeros((2, 2)))
+
+        opt = _DummyOptimizer(
+            _sphere, self.bounds, population=self.init_pop.copy(), n_iter=2, callback=bad_cb
+        )
+        with self.assertRaises(ValueError):
+            opt.optimize()
+
+    def test_accept_better_commits_improvements_and_reverts_inplace_rejects(self):
+        # Row 0 improves (to optimum 0.3, 0.3); row 1 worsens (to 5.0, 5.0)
+        # while mutating `pop` in-place; row 2 replaces a NaN score.
+        def mixed_cb(epoch, scores, pop):
+            del scores
+            if epoch == 0:
+                pop[0] = [0.3, 0.3]  # strictly better
+                pop[1] = [5.0, 5.0]  # strictly worse (must be rejected & reverted!)
+                pop[2] = [1.0, 1.0]  # replaces NaN score (must be accepted!)
+                return CallbackResult(population=pop, accept="better")
+            return None
+
+        opt = _DummyOptimizer(
+            _sphere, self.bounds, population=self.init_pop.copy(), n_iter=1, callback=mixed_cb
+        )
+        opt.scores[2] = np.nan
+        opt.optimize()
+        np.testing.assert_allclose(opt.pop[0], [0.3, 0.3])
+        np.testing.assert_allclose(opt.pop[1], [3.0, 3.0])
+        np.testing.assert_allclose(opt.pop[2], [1.0, 1.0])
+        self.assertAlmostEqual(opt.best_score, 0.0)
+
+    def test_callback_result_stop_with_edit_and_count_epochs(self):
+        counter = CountEpochs()
+
+        def edit_and_stop(epoch, scores, pop):
+            del scores
+            if epoch == 1:
+                edited = pop.copy()
+                edited[0] = [0.3, 0.3]
+                return CallbackResult(stop=True, population=edited, accept="better")
+            return None
+
+        opt = _DummyOptimizer(
+            _sphere,
+            self.bounds,
+            population=self.init_pop.copy(),
+            n_iter=10,
+            callback=[edit_and_stop, counter],
+        )
+        _, score = opt.optimize()
+        self.assertAlmostEqual(score, 0.0)
+        # Stopped during epoch 1 before counter ran on epoch 1.
+        self.assertEqual(counter.epoch, 1)
+
+    @mock.patch("pyBlindOpt.optimizer.tqdm.tqdm")
+    def test_verbose_postfix_updates_after_callback_mutation(self, mock_tqdm):
+        mock_pbar = mock.MagicMock()
+        mock_pbar.__iter__.return_value = [0]
+        mock_tqdm.return_value = mock_pbar
+
+        def inject_optimum(epoch, scores, pop):
+            del epoch, scores
+            edited = pop.copy()
+            edited[0] = [0.3, 0.3]
+            return CallbackResult(population=edited, accept="better")
+
+        opt = _DummyOptimizer(
+            _sphere,
+            self.bounds,
+            population=self.init_pop.copy(),
+            n_iter=1,
+            callback=inject_optimum,
+            verbose=True,
+        )
+        opt.optimize()
+        mock_pbar.set_postfix.assert_called_with(best_score=f"{opt.best_score:.6e}")
 
 
 if __name__ == "__main__":

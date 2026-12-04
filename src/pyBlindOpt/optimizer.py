@@ -189,6 +189,9 @@ class Optimizer(abc.ABC):
                         self.scores[changed_mask] = cand_scores
                         population_changed = True
                     else:
+                        # Restore pre-callback rows first so an in-place
+                        # mutating callback cannot leave rejected rows behind.
+                        self.pop = pre_callback_pop
                         changed_idx = np.flatnonzero(changed_mask)
                         old_scores = self.scores[changed_idx]
                         better = np.isfinite(cand_scores) & (

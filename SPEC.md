@@ -123,7 +123,7 @@ EmptySpaceMutation(
     trigger: Trigger | None = None,
     scope: Literal["global", "envelope", "adaptive"] = "adaptive",
     envelope_pad: float = 0.5,
-    accept: Literal["always", "better"] = "always",
+    accept: Literal["always", "better"] = "better",
     full_batch: bool = False,
     fitness_weight: float = 0.5,
     adaptive_weight: bool = True,
@@ -149,6 +149,12 @@ EmptySpaceMutation(
 - **Amortized Archive & Stratified Anchor Sampler:** Same $O(1)$-amortized doubling buffer and
   two-stage hybrid anchor sampler (`elite_ratio=0.5` thinned elites + toroidal $L^p$ FPS coverage).
 
+### 3.4 Other Built-in Callbacks
+- `EarlyStopping(threshold=0.0) -> bool`: stops when the best non-NaN score is `< threshold` (or all scores are NaN), without `warnings` context overhead.
+- `PatienceStopping(patience=10, min_delta=1e-6, percentage=False) -> bool`: validates `patience >= 1` and `min_delta >= 0.0`, guards `percentage=True` on non-finite `best_score`, and treats all-NaN epochs as stagnation.
+- `CountEpochs() -> None`: records executed epochs (`epoch + 1`).
+- `ClampBounds(bounds, *, trigger=None, full_batch=False) -> CallbackResult | None`: validates `(d, 2)` bounds, fast-paths `None` (zero allocation) when all rows are already feasible, and returns `CallbackResult(population=clipped, accept="always", full_batch=self.full_batch)` when clamping occurs.
+
 ---
 
 ## 4. Measured Performance & Empirical Baselines (`ESS 0.8.2` + `torann 0.8.1`)
@@ -164,18 +170,14 @@ EmptySpaceMutation(
   - Archive `N=2000`: `archive=2.4ms`, `sample_anchors=15.2ms`, `full_candidates=38.4ms` (`trust=0.58`)
   - Archive `N=5000`: `archive=6.1ms`, `sample_anchors=16.8ms`, `full_candidates=34.4ms` (`trust=0.44`)
 
-### Empirical Summary (smoke benchmarks, 8 functions, shifted optima)
-- **OBLESA (`rounds=1`) vs baselines (`n_pop=30, n_iter=60`, 40 runs/dim):**
-  - Consistently beats `random`, `random3x`, and `obl` across `d in {10, 30, 64}` on DE(JADE), PSO, and GWO.
-  - Beats `qobl` on median final score at `d=64` on JADE (`84.7` vs `98.7`) and PSO (`111.2` vs `126.1`),
-    and at `d=30` on GWO (`18.4` vs `25.8`), while tying or trailing `qobl` on `d=10/30` JADE where
-    `qobl` concentrates near the center-shifted optima.
-- **`EmptySpaceMutation` (80 paired runs/optimizer, `d in {10, 30}`, `n_pop=30, n_iter=150`):**
-  - Old probabilistic (`probability=0.1`, pure FPS): broke JADE (`10W/70L`, median ratio `2.96x` worse)
-    and SHADE (`7W/73L`, `2.79x` worse).
-  - New stagnation-aware (`trigger='stagnation'`, hybrid anchors, adaptive weight): cuts median
-    degradation on JADE/SHADE from `~2.9x` down to `1.017x` / `1.001x` (nearly neutral, `34–35` ties)
-    and is net-positive on GA (`3W/2L/75T`).
+### Empirical Summary (Slurm Factorial Sweeps, 10 functions, off-center shifted optima)
+- **OBLESA factorial (`results/oblesa-fact`, job `21181`, 37,000 runs, 1,000 cells across `hc/aca/pso/gwo/jade`, `d in {10, 30, 64, 100}`):**
+  - Every `opp_ess=True` arm beats `qobl` (rank `16.61–17.46` vs `qobl` `17.50`, `random4x` `22.98`, `random` `25.09`, `lhs` `25.23`, `sobol` `25.69`).
+  - Best overall arm: `ob_oe1_w0.25_dw0.1_p1_r1` (rank `16.61`, `547W/416L` = `56.8%` vs `qobl`, median ratio `0.9804`).
+- **`EmptySpaceMutation` factorial (`results/mut-fact`, job `21182`, 12,750 runs, 750 cells across `aca/pso/gwo/jade/shade`, `d in {10, 30, 64}`):**
+  - Old probabilistic (`prob_old_global`): `239W/507L/4T` (`32.0%` active win rate, median active ratio `1.1452x` worse).
+  - Stagnation + `accept='always'` (`sc_adapt_acc_always_f0.2`): `138W/266L/346T` (`34.2%` active win rate, `1.0235x`).
+  - Stagnation + `accept='better'`: eliminates regression across all optimizers and flips net-positive: `sc_adapt_acc_better_f0.2` (`23W/22L`, `51.1%`), `sc_envel_acc_better_f0.2` (`34W/22L`, `60.7%`), `sc_adapt_acc_better_e0.3` (`22W/14L`, `61.1%`), and `sc_adapt_acc_better_p0.5` (`26W/14L`, `65.0%`), all with median active ratio `1.0000`.
 
 ---
 
@@ -183,9 +185,9 @@ EmptySpaceMutation(
 
 | # | Category | Issue / Bottleneck | Status / Next Action |
 |---|---|---|---|
-| 1 | **Contract** | `Optimizer._process_callbacks` evaluates `self.pop[changed_mask]` (`m < n_pop`), breaking strict `n_pop` batch neuro-evolution servers when `EmptySpaceMutation` fires with `fraction < 1.0`. | Documented as a partial-batch exception (like `cs`). Fix by adding an optional `strict_batch` / full-population callback evaluation mode in `Optimizer` when neuro-evolution demos use partial-row callbacks. |
-| 2 | **Algorithm** | Global-box ESS probes still inject distant outliers into contracting difference-vector optimizers (JADE/SHADE) when stagnation fires (`6W/40L` on JADE, though median ratio is `1.017x`). | Investigate an optional **envelope-scoped search box** (expanded bounding box around the current population) when `pop_spread` is contracting, keeping global-box placement for full-collapse escapes. |
-| 3 | **Algorithm** | In ESS 0.8.2, `fitness_weight` saturates above `1 / trust` for uphill damping and above `PLACEMENT_WEIGHT_CAP = 0.5` during placement (`force_weight=1.0` and `4.0` were identical at `d=64`). | Re-run the Slurm `bench_init_oblesa.py` sweep over `force_weight in [0.0, 0.25, 0.5, 1.0, 2.0]`, `p in [0.5, 0.75, 1.0]`, `rounds in [1, 2, 3]`, and `opp_ess in [False, True]` to re-tune ESS 0.8.2 defaults. |
+| 1 | **Contract** | `Optimizer._process_callbacks` evaluates `self.pop[changed_mask]` (`m < n_pop`), breaking strict `n_pop` batch neuro-evolution servers when `EmptySpaceMutation` or `ClampBounds` fires with partial rows. | **Resolved** via `CallbackResult(full_batch=True)` in `Optimizer._process_callbacks`, `EmptySpaceMutation`, and `ClampBounds`. |
+| 2 | **Algorithm** | Global-box ESS probes injected distant outliers into contracting difference-vector optimizers (JADE/SHADE). | **Resolved** via `scope='envelope'|'adaptive'` and default `accept='better'` (verified in `mut-fact`: flips active win rate from `32.0%` to `51.1–65.0%` with `1.0000` median active ratio). |
+| 3 | **Algorithm** | In ESS 0.8.2, `fitness_weight` saturates above `1 / trust` for uphill damping and above `PLACEMENT_WEIGHT_CAP = 0.5` during placement. | **Measured** in `oblesa-fact` (job `21181`): `opp_ess=True` with `force_weight=0.25–0.5, diversity_weight=0.0–0.1` achieves top rank (`16.61`, `56.8%` vs `qobl`). |
 | 4 | **Performance** | `ess.esa` `setup_s` (~45% of wall time at `d=100`, `32.8 ms`) and `force_s` (~22%, `15.6 ms`) dominate `oblesa` wall time, and multi-round `oblesa` pays this serially per round. | Upstream ESS/torann optimization (index reuse across rounds or faster `InverseDistance` LOO fit); within `pyBlindOpt`, `k_cand=64` already avoids the 4.5–7x cost of large pools. |
 | 5 | **Performance** | `_sample_anchors` toroidal FPS takes `~15–17 ms` at `N=2000..5000, d=30, anchors=120`. | Bounded by the `max(1024, 8 * m)` candidate cap and `p == 1.0` power-skip fast path; further speedup requires incremental anchor maintenance or compiled toroidal FPS. |
 | 6 | **Edge Case** | `oblesa` forwards `bounds` directly to `ess.esa`, which fails on zero-width (fixed) dimensions (`bounds[:, 0] == bounds[:, 1]`), unlike `EmptySpaceMutation` which strips fixed dims. | Strip and restore fixed dimensions in `_ess_engine` if fixed-parameter domains are needed in `oblesa`. |

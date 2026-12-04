@@ -10,13 +10,17 @@ to modify behavior (e.g., Early Stopping).
 import collections.abc
 import dataclasses
 import typing
-import warnings
 
 import ess  # type: ignore[reportMissingImports]
 import numpy as np
 
 #: Trigger callable deciding whether an action callback should fire at `epoch`.
 Trigger = collections.abc.Callable[[int, np.ndarray, np.ndarray], bool]
+
+#: Callback callable accepted by `Optimizer`.
+Callback = collections.abc.Callable[
+    [int, np.ndarray, np.ndarray], "bool | np.ndarray | CallbackResult | None"
+]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -170,25 +174,23 @@ class EarlyStopping:
             threshold (float): The target fitness value.
         """
         self.epoch = 0
-        self.threshold = threshold
+        self.threshold = float(threshold)
 
     def __call__(
         self, epoch: int, fitness: np.ndarray, population: np.ndarray
-    ) -> bool | np.ndarray | None:
+    ) -> bool:
         """
         Checks the stop condition.
 
         Returns:
             bool: True if stop condition is met, False otherwise.
         """
+        del population
         self.epoch = epoch
-        # Safely get the minimum, ignoring NaNs.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", category=RuntimeWarning)
-            best_fitness = np.nanmin(fitness)
-
+        scores = np.asarray(fitness, dtype=float)
+        valid = scores[~np.isnan(scores)]
         # If all values are NaN, or the best fitness hits the threshold, stop.
-        return bool(np.isnan(best_fitness) or best_fitness < self.threshold)
+        return bool(valid.size == 0 or float(np.min(valid)) < self.threshold)
 
 
 class PatienceStopping:
@@ -212,9 +214,13 @@ class PatienceStopping:
             percentage: If True, `min_delta` is treated as a fractional percentage
                         (e.g., 0.01 for 1% improvement) relative to the best score.
         """
-        self.patience = patience
-        self.min_delta = min_delta
-        self.percentage = percentage
+        if patience < 1:
+            raise ValueError(f"patience must be at least 1, got {patience}")
+        if min_delta < 0.0:
+            raise ValueError(f"min_delta must be non-negative, got {min_delta}")
+        self.patience = int(patience)
+        self.min_delta = float(min_delta)
+        self.percentage = bool(percentage)
         self.wait = 0
         self.best_score = np.inf
         self.epoch = 0
@@ -226,30 +232,31 @@ class PatienceStopping:
         Returns:
             bool: True if patience is exhausted.
         """
+        del population
         self.epoch = epoch
-        # Safely get the minimum, ignoring NaNs.
-        # Catch warnings if all values are NaN.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", category=RuntimeWarning)
-            current_best = np.nanmin(fitness)
+        scores = np.asarray(fitness, dtype=float)
+        valid = scores[~np.isnan(scores)]
 
-        # If the entire population failed (all NaNs), treat it as stagnation
-        if np.isnan(current_best):
+        # If the entire population failed (all NaNs), treat it as stagnation.
+        if valid.size == 0:
             self.wait += 1
             return self.wait >= self.patience
 
-        # Calculate the required threshold for improvement
-        if self.percentage and self.best_score != np.inf:
-            # Require an improvement of min_delta * best_score
-            # We use abs() in case the objective function yields negative scores
-            threshold = self.best_score - (abs(self.best_score) * self.min_delta)
-        else:
-            threshold = self.best_score - self.min_delta
+        current_best = float(np.min(valid))
 
-        # Check for improvement
+        # Calculate the required threshold for improvement.
+        if self.percentage and np.isfinite(self.best_score):
+            # Require an improvement of min_delta * |best_score|.
+            threshold = self.best_score - (abs(self.best_score) * self.min_delta)
+        elif np.isfinite(self.best_score):
+            threshold = self.best_score - self.min_delta
+        else:
+            threshold = self.best_score
+
+        # Check for improvement.
         if current_best < threshold:
             self.best_score = current_best
-            self.wait = 0  # Reset patience
+            self.wait = 0
         else:
             self.wait += 1
             if self.wait >= self.patience:
@@ -271,42 +278,70 @@ class CountEpochs:
 
     def __call__(
         self, epoch: int, fitness: np.ndarray, population: np.ndarray
-    ) -> bool | np.ndarray | None:
+    ) -> None:
         """
         Increments internal epoch counter.
         """
+        del fitness, population
         self.epoch = epoch + 1
-        return None
 
 
 class ClampBounds:
     """
     Population Constraint Callback.
 
-    A population modification callback that forcibly clips all particles to
-    stay within the defined search bounds at the end of every epoch.
+    A population modification callback that forcibly clips out-of-bounds
+    particles back into the defined search bounds. Returns ``None`` when the
+    population is already feasible (zero allocation), or a
+    :class:`CallbackResult` when at least one coordinate is clipped.
 
     **Action:**
     $$ x_{i,d} = \\max(\\min(x_{i,d}, upper_d), lower_d) $$
     """
 
-    def __init__(self, bounds: np.ndarray) -> None:
+    def __init__(
+        self,
+        bounds: np.ndarray,
+        *,
+        trigger: Trigger | None = None,
+        full_batch: bool = False,
+    ) -> None:
         """
         Args:
-            bounds (np.ndarray): The min/max bounds matrix.
+            bounds (np.ndarray): The min/max bounds matrix, shape $(d, 2)$.
+            trigger (Trigger | None): Optional trigger gating when clamping
+                runs. ``None`` (default) checks every epoch.
+            full_batch (bool): Forwarded in :class:`CallbackResult`; when
+                ``True``, `Optimizer` evaluates the full ``n_pop`` batch.
         """
-        self.bounds = bounds
+        arr = np.asarray(bounds, dtype=float)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError(f"bounds must have shape (d, 2), got {arr.shape}")
+        if np.any(arr[:, 0] > arr[:, 1]):
+            raise ValueError("bounds lower values must not exceed upper values")
+        self.bounds = arr
+        self._lo = arr[:, 0]
+        self._hi = arr[:, 1]
+        self.trigger = trigger
+        self.full_batch = bool(full_batch)
 
     def __call__(
         self, epoch: int, fitness: np.ndarray, population: np.ndarray
-    ) -> bool | np.ndarray | None:
+    ) -> CallbackResult | None:
         """
-        Modifies the population in-place (or returns new array).
-
-        Returns:
-            np.ndarray: The clipped population.
+        Clips out-of-bounds coordinates and returns a structured `CallbackResult`,
+        or ``None`` when all individuals are already inside `bounds`.
         """
-        return np.clip(population, self.bounds[:, 0], self.bounds[:, 1])
+        if self.trigger is not None and not self.trigger(epoch, fitness, population):
+            return None
+        if not (np.any(population < self._lo) or np.any(population > self._hi)):
+            return None
+        clipped = np.clip(population, self._lo, self._hi)
+        return CallbackResult(
+            population=clipped,
+            accept="always",
+            full_batch=self.full_batch,
+        )
 
 
 class EmptySpaceMutation:
@@ -318,20 +353,19 @@ class EmptySpaceMutation:
     epochs since the last best-score improvement and normalized population
     spread in search space.
 
-    **At a mutation event** (by default when the optimizer stagnates for
-    `patience` epochs, respecting `cooldown`; or randomly at `probability`
-    per epoch when `trigger='probabilistic'`), it builds a stratified anchor
-    set from the archive (thinned elite anchors for ESS's `InverseDistance`
-    fitness terrain plus farthest-point coverage anchors for fair repulsion)
-    and asks `ess.esa` for $m$ points to replace the $m$ worst members. The
-    best members are never touched.
+    **At a mutation event** (decided by the composable `trigger`, defaulting to
+    `StagnationTrigger(patience=10, min_delta=1e-6, warmup=1, cooldown=5)`), it
+    builds a stratified anchor set from the archive (thinned elite anchors for
+    ESS's `InverseDistance` fitness terrain plus farthest-point coverage anchors
+    for fair repulsion) and asks `ess.esa` for $m$ points to replace the $m$
+    worst members. The best members are never touched.
 
-    **Batch-size note (SPEC):** The callback returns the edited population
-    without evaluating it; `Optimizer._process_callbacks` re-evaluates only
-    the $m$ changed rows (`m < n_pop`). Like `cuckoo_search`, this is a
-    documented partial-batch exception when `fraction < 1.0`. Objectives that
-    require strict `n_pop`-sized batches (e.g. live neuro-evolution servers)
-    must account for this (see `SPEC.md`).
+    **Callback API & Batch Contract (SPEC):** Returns a :class:`CallbackResult`
+    without evaluating the candidates directly. By default `accept='better'`
+    commits only probes that improve on the replaced member's score (zero extra
+    evaluations), and `full_batch=False` re-evaluates only the $m$ changed rows
+    (pass `full_batch=True` when the objective requires strict `n_pop` batches,
+    e.g. live neuro-evolution servers; see `SPEC.md`).
 
     **Action:** with stratified anchors $A_s \\subseteq A$ and worst members $W$,
     $$ W \\leftarrow \\mathrm{esa}(A_s, n=m, \\mathrm{fitness}=f(A_s)) $$
@@ -345,7 +379,7 @@ class EmptySpaceMutation:
         trigger: Trigger | None = None,
         scope: typing.Literal["global", "envelope", "adaptive"] = "adaptive",
         envelope_pad: float = 0.5,
-        accept: typing.Literal["always", "better"] = "always",
+        accept: typing.Literal["always", "better"] = "better",
         full_batch: bool = False,
         fitness_weight: float = 0.5,
         adaptive_weight: bool = True,
@@ -423,10 +457,25 @@ class EmptySpaceMutation:
             raise ValueError(f"elite_ratio must be in [0, 1), got {elite_ratio}")
         if not 0.0 < p <= 1.0:
             raise ValueError(f"p must be in (0, 1], got {p}")
+        if search_mode not in ("auto", "k_nn", "radius"):
+            raise ValueError(
+                f"search_mode must be 'auto', 'k_nn' or 'radius', got {search_mode!r}"
+            )
+        if radius is not None and not 0.0 < radius <= 1.0:
+            raise ValueError(f"radius must be in (0, 1], got {radius}")
+        if radius_target is not None and radius_target < 1:
+            raise ValueError(
+                f"radius_target must be at least 1, got {radius_target}"
+            )
         if k_cand < 1:
             raise ValueError(f"k_cand must be at least 1, got {k_cand}")
 
-        self.bounds = np.array(bounds, dtype=float)
+        arr = np.array(bounds, dtype=float)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError(f"bounds must have shape (d, 2), got {arr.shape}")
+        if np.any(arr[:, 0] > arr[:, 1]):
+            raise ValueError("bounds lower values must not exceed upper values")
+        self.bounds = arr
         self.fraction = float(fraction)
         self.trigger: Trigger = StagnationTrigger() if trigger is None else trigger
         self.scope = scope
@@ -503,16 +552,13 @@ class EmptySpaceMutation:
     def _archive(self, population: np.ndarray, scores: np.ndarray) -> None:
         """Adds rows not seen before to the amortized doubling archive."""
         rows = []
-        keys = []
         for i in range(population.shape[0]):
             key = population[i].tobytes()
             if key not in self._seen:
                 self._seen.add(key)
                 rows.append(i)
-                keys.append(key)
         if not rows:
             return
-        del keys
         positions = self._to_search(population[rows])[:, self.free]
         new_count = len(rows)
         needed = self._size + new_count
@@ -598,10 +644,7 @@ class EmptySpaceMutation:
             for j in range(1, m_elite):
                 dist_c = np.minimum(dist_c, self._toroidal_lp(cand_unit, unit[chosen[j]]))
             # Mask out any already-chosen elite indices present in cand_idx.
-            chosen_set = set(chosen[:m_elite].tolist())
-            for pos_idx, orig_idx in enumerate(cand_idx):
-                if int(orig_idx) in chosen_set:
-                    dist_c[pos_idx] = -1.0
+            dist_c[np.isin(cand_idx, chosen[:m_elite])] = -1.0
             for i in range(m_elite, m):
                 pick_local = int(np.argmax(dist_c))
                 chosen[i] = int(cand_idx[pick_local])
