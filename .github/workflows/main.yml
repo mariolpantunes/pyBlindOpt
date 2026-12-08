@@ -38,7 +38,7 @@ jobs:
           # both sides run the same version. Unpinned, a ruff release that
           # enables new rules by default fails a PR that changed none of the
           # code it flags, which is exactly what happened at 0.16.
-          # Pinned in setup.cfg's `dev` extra, the single source of truth
+          # Pinned in pyproject's `dev` extra, the single source of truth
           # this job and `pre-commit` both install from.
           pip install ".[dev]"
 

@@ -141,10 +141,10 @@ component of JADE, not a standalone upgrade.
 
 ## Installation
 
-The library can be installed directly from GitHub by adding the following line to your `requirements.txt` file:
+The library can be installed directly from GitHub by adding the following dependency to your `pyproject.toml`:
 
 ```bash
-git+[https://github.com/mariolpantunes/pyBlindOpt@main#egg=pyBlindOpt](https://github.com/mariolpantunes/pyBlindOpt@main#egg=pyBlindOpt)
+dependencies = ["pyBlindOpt @ git+https://github.com/mariolpantunes/pyBlindOpt@main"]
 ```
 
 Alternatively, you can install a specific version from PyPI:

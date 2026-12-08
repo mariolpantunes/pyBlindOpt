@@ -32,7 +32,7 @@ __url__ = "https://github.com/mariolpantunes/pyBlindOpt"
 __status__ = "Development"
 
 # Read from the installed distribution rather than a literal here: hand-kept
-# copies drifted from `setup.cfg` (0.3.0 shipped reporting 0.2.0), and there is
+# copies drifted from the published one (0.3.0 shipped reporting 0.2.0), and there is
 # no way for that to happen when there is only one copy. Source checkouts that
 # were never installed have no metadata, hence the fallback.
 try:
