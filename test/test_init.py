@@ -998,5 +998,87 @@ class TestOblesaArgumentValidation(unittest.TestCase):
                 self.assertEqual(np.asarray(out).shape, (10, 6))
 
 
+class TestSotaOblAndFixedDims(unittest.TestCase):
+    """Tests for SOTA OBL modes (QROBL, GOBL, COBL), n_rounds, and fixed dims."""
+
+    def setUp(self):
+        self.bounds = np.tile([-5.0, 5.0], (5, 1))
+
+    @staticmethod
+    def _sphere(x: np.ndarray) -> np.ndarray:
+        arr = np.atleast_2d(x)
+        return np.sum(arr * arr, axis=1)
+
+    def test_oppose_qrobl_cobl_gobl_properties(self):
+        rng = np.random.default_rng(123)
+        pop = rng.uniform(-5.0, 5.0, size=(20, 5))
+        center = 0.5 * (self.bounds[:, 0] + self.bounds[:, 1])
+
+        qrobl = init._oppose(pop, self.bounds, "quasi_reflected", rng)
+        self.assertTrue(utils.assert_bounds(qrobl, self.bounds))
+        self.assertTrue(np.all(qrobl >= np.minimum(center, pop) - 1e-12))
+        self.assertTrue(np.all(qrobl <= np.maximum(center, pop) + 1e-12))
+
+        cobl = init._oppose(pop, self.bounds, "centroid", rng)
+        self.assertTrue(utils.assert_bounds(cobl, self.bounds))
+
+        gobl = init._oppose(pop, self.bounds, "generalized", rng)
+        self.assertTrue(utils.assert_bounds(gobl, self.bounds))
+        dyn_lo, dyn_hi = np.min(pop, axis=0), np.max(pop, axis=0)
+        self.assertTrue(np.all(gobl >= dyn_lo - 1e-12))
+        self.assertTrue(np.all(gobl <= dyn_hi + 1e-12))
+
+        with self.assertRaises(ValueError):
+            init._oppose(pop, self.bounds, "unknown", rng)
+
+    def test_sota_obl_initializers_and_n_rounds(self):
+        for fn in (
+            init.quasi_reflected_opposition_based,
+            init.generalized_opposition_based,
+            init.centroid_opposition_based,
+        ):
+            with self.subTest(fn=fn.__name__):
+                p1 = fn(self._sphere, self.bounds, n_pop=12, seed=7)
+                p2 = fn(self._sphere, self.bounds, n_pop=12, seed=7)
+                np.testing.assert_array_equal(p1, p2)
+                self.assertEqual(p1.shape, (12, 5))
+                self.assertTrue(utils.assert_bounds(p1, self.bounds))
+
+                p4 = fn(
+                    self._sphere,
+                    self.bounds,
+                    population=utils.SobolSampler(np.random.default_rng(7), scramble="lms"),
+                    n_pop=12,
+                    seed=7,
+                    n_rounds=2,
+                )
+                self.assertEqual(p4.shape, (12, 5))
+                self.assertTrue(utils.assert_bounds(p4, self.bounds))
+
+                with self.assertRaises(ValueError):
+                    fn(self._sphere, self.bounds, n_pop=12, seed=7, n_rounds=0)
+                with self.assertRaises(ValueError):
+                    fn(self._sphere, self.bounds, population=np.zeros((12, 5)), n_pop=12, n_rounds=2)
+
+    def test_oblesa_new_opp_modes_and_fixed_dims(self):
+        for mode in ("quasi_reflected", "centroid", "generalized"):
+            with self.subTest(opp=mode):
+                pop = init.oblesa(self._sphere, self.bounds, n_pop=10, opp=mode, seed=4)
+                self.assertEqual(pop.shape, (10, 5))
+                self.assertTrue(utils.assert_bounds(pop, self.bounds))
+
+        mixed_b = np.array([[-5.0, 5.0], [2.0, 2.0], [-3.0, 3.0]])
+        pop_m = init.oblesa(self._sphere, mixed_b, n_pop=8, seed=1)
+        self.assertEqual(pop_m.shape, (8, 3))
+        np.testing.assert_allclose(pop_m[:, 1], 2.0)
+
+        fixed_b = np.array([[2.0, 2.0], [-1.0, -1.0]])
+        pop_f = init.oblesa(self._sphere, fixed_b, n_pop=6, seed=1)
+        self.assertEqual(pop_f.shape, (6, 2))
+        np.testing.assert_allclose(pop_f[:, 0], 2.0)
+        np.testing.assert_allclose(pop_f[:, 1], -1.0)
+        self.assertEqual(init._ess_engine(np.zeros((4, 2)), fixed_b, n=0, seed=1).shape, (0, 2))
+
+
 if __name__ == "__main__":
     unittest.main()

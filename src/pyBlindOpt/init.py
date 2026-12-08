@@ -66,6 +66,104 @@ def _parse_population_arg(
     return pop, n_pop
 
 
+_OPP_ACTIVE_MODES = ("standard", "quasi", "quasi_reflected", "centroid", "generalized")
+_OPP_MODES = ("none", *_OPP_ACTIVE_MODES)
+
+
+def _oppose(
+    pop: np.ndarray,
+    bounds: np.ndarray,
+    mode: str,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Apply an opposition transform to `pop` within `bounds`.
+
+    Supported modes: ``'standard'``, ``'quasi'`` (QOBL), ``'quasi_reflected'``
+    (QROBL), ``'centroid'`` (COBL), and ``'generalized'`` (GOBL).
+    """
+    lower, upper = bounds[:, 0], bounds[:, 1]
+    if mode == "standard":
+        opp = lower + (upper - pop)
+    elif mode == "quasi":
+        opp = lower + (upper - pop)
+        center = lower + (upper - lower) / 2.0
+        opp = rng.uniform(np.minimum(center, opp), np.maximum(center, opp))
+    elif mode == "quasi_reflected":
+        center = lower + (upper - lower) / 2.0
+        opp = rng.uniform(np.minimum(center, pop), np.maximum(center, pop))
+    elif mode == "centroid":
+        centroid = np.mean(pop, axis=0)
+        opp = 2.0 * centroid - pop
+        oob = (opp < lower) | (opp > upper)
+        if np.any(oob):
+            opp = np.where(oob, rng.uniform(lower, upper, size=opp.shape), opp)
+    elif mode == "generalized":
+        dyn_lo = np.min(pop, axis=0)
+        dyn_hi = np.max(pop, axis=0)
+        k = rng.uniform(0.0, 1.0, size=(pop.shape[0], 1))
+        opp = k * (dyn_lo + dyn_hi) - pop
+        oob = (opp < dyn_lo) | (opp > dyn_hi)
+        if np.any(oob):
+            opp = np.where(oob, rng.uniform(dyn_lo, dyn_hi, size=opp.shape), opp)
+    else:
+        raise ValueError(f"Unknown opposition mode {mode!r}")
+    return utils.check_bounds(opp, bounds)
+
+
+def _obl_init(
+    objective: collections.abc.Callable,
+    bounds: np.ndarray,
+    population: np.ndarray | utils.Sampler | None,
+    n_pop: int,
+    n_jobs: int,
+    seed: int | np.random.Generator | None,
+    *,
+    mode: str,
+    n_rounds: int = 1,
+) -> np.ndarray:
+    """Shared OBL initializer pipeline with strict `n_pop`-row batching."""
+    if n_rounds < 1:
+        raise ValueError(f"n_rounds must be >= 1, got {n_rounds}")
+    if n_rounds > 1 and isinstance(population, np.ndarray):
+        raise ValueError("n_rounds > 1 cannot be combined with a fixed population array.")
+
+    rng = (
+        np.random.default_rng(seed)
+        if not isinstance(seed, np.random.Generator)
+        else seed
+    )
+
+    if n_rounds == 1:
+        pop, n_pop = _parse_population_arg(population, n_pop, bounds, rng)
+    else:
+        if n_pop < 1:
+            raise ValueError(f"n_pop must be >= 1, got {n_pop}")
+        if isinstance(population, utils.Sampler):
+            sampler = population
+        elif population is None:
+            sampler = utils.RandomSampler(rng)
+        else:
+            raise ValueError("Population must be None, ndarray, or PopulationSampler.")
+        pop = get_initial_population(n_rounds * n_pop, bounds, sampler)
+
+    pop_opp = _oppose(pop, bounds, mode, rng)
+    scores = np.concatenate([
+        utils.compute_objective(pop[i : i + n_pop], objective, n_jobs)
+        for i in range(0, pop.shape[0], n_pop)
+    ])
+    scores_opp = np.concatenate([
+        utils.compute_objective(pop_opp[i : i + n_pop], objective, n_jobs)
+        for i in range(0, pop_opp.shape[0], n_pop)
+    ])
+
+    combined_pop = np.vstack((pop, pop_opp))
+    combined_scores = np.concatenate((scores, scores_opp))
+    idx = utils.select_indices(
+        combined_pop, combined_scores, n_pop, selection="best", diversity_weight=0.0, rng=rng
+    )
+    return combined_pop[idx]
+
+
 def opposition_based(
     objective: collections.abc.Callable,
     bounds: np.ndarray,
@@ -73,49 +171,19 @@ def opposition_based(
     n_pop: int = 10,
     n_jobs: int = 1,
     seed: int | np.random.Generator | None = 42,
+    *,
+    n_rounds: int = 1,
 ) -> np.ndarray:
     """
     Opposition-Based Learning (OBL) Initialization.
 
-    Generates a population and its "opposite" in the search space, then selects
-    the best $N$ individuals from the combined pool ($2N$).
-
-    **Opposite Point Formula:**
-    For a point $x \\in [a, b]$, the opposite $\\breve{x}$ is:
-    $$ \\breve{x} = a + b - x $$
-
-    **Analogy:**
-    If looking for gold, check your current spot, but also check the exact
-    opposite side of the map. Often, if one side is bad, the opposite is promising.
-
-    Returns:
-        np.ndarray: The fittest $N$ individuals from the union of random and opposite populations.
+    Generates a population (of size ``n_rounds * n_pop``) and its opposite
+    ($\\breve{x} = a + b - x$), evaluates strictly in ``n_pop``-row batches,
+    and selects the fittest ``n_pop`` individuals from the ``2 * n_rounds * n_pop`` pool.
     """
-    rng = (
-        np.random.default_rng(seed)
-        if not isinstance(seed, np.random.Generator)
-        else seed
+    return _obl_init(
+        objective, bounds, population, n_pop, n_jobs, seed, mode="standard", n_rounds=n_rounds
     )
-
-    pop, n_pop = _parse_population_arg(population, n_pop, bounds, rng)
-
-    # compute the fitness of the initial population
-    scores = utils.compute_objective(pop, objective, n_jobs)
-
-    # compute the opposition population
-    lower = bounds[:, 0]
-    upper = bounds[:, 1]
-    pop_opp = utils.check_bounds(lower + (upper - pop), bounds)
-
-    # compute the fitness of the opposition population
-    scores_opp = utils.compute_objective(pop_opp, objective, n_jobs)
-
-    # merge the results and filter
-    combined_pop = np.vstack((pop, pop_opp))
-    combined_scores = np.concatenate((scores, scores_opp))
-    top_k_indices = np.argpartition(combined_scores, n_pop)[:n_pop]
-
-    return combined_pop[top_k_indices]
 
 
 def round_init(
@@ -177,88 +245,87 @@ def quasi_opposition_based(
     n_pop: int = 10,
     n_jobs: int = 1,
     seed: int | np.random.Generator | None = 42,
+    *,
+    n_rounds: int = 1,
 ) -> np.ndarray:
     """
     Quasi-Opposition Based Learning (QOBL) Initialization.
 
-    An extension of OBL. Instead of checking the exact opposite point, it samples
-    a random point between the search space center $C$ and the opposite point $\\breve{x}$.
-
-    **Formula:**
-    $$ C = \\frac{a + b}{2}, \\quad \\breve{x} = a + b - x $$
-    $$ x_{q} \\sim U(\\min(C, \\breve{x}), \\max(C, \\breve{x})) $$
-
-    Ref: "A comprehensive study of opposition-based learning" (2014).
-
-    Returns:
-        np.ndarray: The fittest $N$ individuals from the combined pool.
+    Samples each opposite point uniformly between the domain center $C$ and
+    the standard opposite $\\breve{x}$, evaluates in ``n_pop``-row batches, and
+    returns the fittest ``n_pop`` individuals from the ``2 * n_rounds * n_pop`` pool.
     """
-    rng = (
-        np.random.default_rng(seed)
-        if not isinstance(seed, np.random.Generator)
-        else seed
+    return _obl_init(
+        objective, bounds, population, n_pop, n_jobs, seed, mode="quasi", n_rounds=n_rounds
     )
 
-    # 1. Base Population
-    pop, n_pop = _parse_population_arg(population, n_pop, bounds, rng)
-    scores = utils.compute_objective(pop, objective, n_jobs)
 
-    # 2. Compute Center and Opposite
-    lower, upper = bounds[:, 0], bounds[:, 1]
-    center = lower + (upper - lower) / 2.0
-
-    # Standard Opposition: x_opp = a + b - x
-    pop_opp = lower + (upper - pop)
-
-    # 3. Quasi-Opposition Logic
-    # We sample uniformly between [Center, Opposite]
-    # Note: center and pop_opp are arrays (N, D).
-    # We need element-wise min/max to ensure correct random range
-    low_bound = np.minimum(center, pop_opp)
-    high_bound = np.maximum(center, pop_opp)
-
-    pop_quasi = rng.uniform(low_bound, high_bound)
-
-    # Check bounds (QOBL can sometimes drift slightly, though theoretically safe here)
-    pop_quasi = utils.check_bounds(pop_quasi, bounds)
-
-    # 4. Evaluate
-    scores_quasi = utils.compute_objective(pop_quasi, objective, n_jobs)
-
-    # 5. Selection (Greedy vs Combined)
-    # Standard QOBL usually merges and picks top N
-    combined_pop = np.vstack((pop, pop_quasi))
-    combined_scores = np.concatenate((scores, scores_quasi))
-
-    top_k_indices = np.argpartition(combined_scores, n_pop)[:n_pop]
-
-    return combined_pop[top_k_indices]
-
-
-def _oppose(
-    pop: np.ndarray,
+def quasi_reflected_opposition_based(
+    objective: collections.abc.Callable,
     bounds: np.ndarray,
-    mode: str,
-    rng: np.random.Generator,
+    population: np.ndarray | utils.Sampler | None = None,
+    n_pop: int = 10,
+    n_jobs: int = 1,
+    seed: int | np.random.Generator | None = 42,
+    *,
+    n_rounds: int = 1,
 ) -> np.ndarray:
     """
-    Reflect `pop` through the centre of `bounds`.
+    Quasi-Reflected Opposition-Based Learning (QROBL) Initialization.
 
-    `mode` is 'standard' for the exact reflection or 'quasi' for a point drawn
-    uniformly between the centre and that reflection. Shared by the base
-    population and the empty-space block so the two cannot drift apart.
-
-    Note the frame is whatever `bounds` is handed. Opposing the probes about
-    the *domain* centre when they were placed inside an elite sub-box throws
-    them straight back out of it; reflecting them within their own search box
-    keeps them where the restriction intended.
+    Samples each quasi-reflected point uniformly between the base point $x$
+    and the domain center $C = (a + b) / 2$ (Ergezer et al., 2009), evaluates in
+    ``n_pop``-row batches, and returns the fittest ``n_pop`` individuals.
     """
-    lower, upper = bounds[:, 0], bounds[:, 1]
-    opp = lower + (upper - pop)
-    if mode == "quasi":
-        center = lower + (upper - lower) / 2.0
-        opp = rng.uniform(np.minimum(center, opp), np.maximum(center, opp))
-    return utils.check_bounds(opp, bounds)
+    return _obl_init(
+        objective, bounds, population, n_pop, n_jobs, seed,
+        mode="quasi_reflected", n_rounds=n_rounds,
+    )
+
+
+def generalized_opposition_based(
+    objective: collections.abc.Callable,
+    bounds: np.ndarray,
+    population: np.ndarray | utils.Sampler | None = None,
+    n_pop: int = 10,
+    n_jobs: int = 1,
+    seed: int | np.random.Generator | None = 42,
+    *,
+    n_rounds: int = 1,
+) -> np.ndarray:
+    """
+    Generalized / Stochastic Opposition-Based Learning (GOBL) Initialization.
+
+    Uses dynamic per-dimension bounds $[a_j, b_j] = [\\min_i x_{ij}, \\max_i x_{ij}]$
+    and per-individual scaling $k_i \\sim U(0, 1)$ in $\\breve{x}_{ij} = k_i(a_j + b_j) - x_{ij}$
+    with uniform repair into $[a_j, b_j]$ (Wang et al., 2011).
+    """
+    return _obl_init(
+        objective, bounds, population, n_pop, n_jobs, seed,
+        mode="generalized", n_rounds=n_rounds,
+    )
+
+
+def centroid_opposition_based(
+    objective: collections.abc.Callable,
+    bounds: np.ndarray,
+    population: np.ndarray | utils.Sampler | None = None,
+    n_pop: int = 10,
+    n_jobs: int = 1,
+    seed: int | np.random.Generator | None = 42,
+    *,
+    n_rounds: int = 1,
+) -> np.ndarray:
+    """
+    Centroid Opposition-Based Learning (COBL) Initialization.
+
+    Reflects each individual across the population centroid $M = \\mathrm{mean}(P_0)$
+    via $\\breve{x}_i = 2 M - x_i$ with uniform in-bounds repair (Rahnamayan et al., 2014).
+    """
+    return _obl_init(
+        objective, bounds, population, n_pop, n_jobs, seed,
+        mode="centroid", n_rounds=n_rounds,
+    )
 
 
 #: The empty-space backend behind the `force` knob of :func:`oblesa`.
@@ -316,6 +383,15 @@ def _ess_engine(
 
     """
     del ignored
+    b = np.asarray(bounds, dtype=float)
+    dim = b.shape[0]
+    if n <= 0:
+        return np.empty((0, dim), dtype=float)
+
+    lo, hi = b[:, 0], b[:, 1]
+    free = (hi - lo) > 0.0
+    if not np.any(free):
+        return np.tile(lo, (n, 1))
 
     fitness = None
     if scores is not None:
@@ -331,7 +407,7 @@ def _ess_engine(
         keep = utils.select_anchors(
             samples,
             score_arr,
-            bounds,
+            b,
             max_anchors=anchors,
             elite_ratio=elite_ratio,
             p=p,
@@ -341,10 +417,22 @@ def _ess_engine(
         if fitness is not None:
             fitness = fitness[keep]
 
-    return ess.esa(samples, bounds, n=n, seed=seed, fitness=fitness,
-                   fitness_weight=fitness_weight, p=p,
-                   search_mode=search_mode, radius=radius,  # type: ignore[reportArgumentType]
-                   radius_target=radius_target, init_pool=k_cand)
+    placed = ess.esa(
+        samples[:, free],
+        b[free],
+        n=n,
+        seed=seed,
+        fitness=fitness,
+        fitness_weight=fitness_weight,
+        p=p,
+        search_mode=search_mode,  # type: ignore[reportArgumentType]
+        radius=radius,
+        radius_target=radius_target,
+        init_pool=k_cand,
+    )
+    out = np.tile(lo, (n, 1))
+    out[:, free] = placed
+    return utils.check_bounds(out, b)
 
 
 _ess_engine.accepts = frozenset(  # type: ignore[reportFunctionMemberAccess]
@@ -497,37 +585,17 @@ def oblesa(
             over the blended score -- *not* uniform sampling) or 'maximin'
             (sequential maximin over the fittest candidates). See
             :func:`pyBlindOpt.utils.select_indices`.
-        opp (str): Opposition applied to the base sample: 'none', 'standard'
-            (exact reflection) or 'quasi' (stochastic, between centre and
-            reflection). 'none' makes this random + empty-space with no
-            opposition stage at all.
-        opp_ess (bool): Apply the same transform to the empty-space block,
-            appending the result to the pool. The premise is qOBL's, one level
-            down: an empty-region centroid is a guess, and the segment from the
-            centre toward its opposite is where quasi-opposition says the
-            payoff tends to sit. Ignored when `opp='none'` or `n_ess=0`.
-            Default False, and that default is now the conservative choice
-            rather than the measured one. The figures it was set from (worth
-            1.6 points of acceleration rate; *compressing* the guided margin
-            from +6.1 to +3.6) were taken on a different empty-space backend
-            that no longer exists, and this knob was then held fixed at False
-            through every sweep since, so nothing re-checked it against
-            `ess.esa` until now.
-
-            Against `ess.esa` it helps, and it helps more as dimension rises.
-            On `cs`, acceleration rate at `force_weight=2`, 5 landscapes
-            x 8 seeds:
-
-            | d              |   8 |  16 |  32 |  64 | 100 |
-            |----------------|-----|-----|-----|-----|-----|
-            | `opp_ess=False`| 32.5| 29.5| 31.0| 44.0| 52.0|
-            | `opp_ess=True` | 32.5| 29.5| 33.2| 52.0| 62.0|
-
-            which is the opposite sign to the note it replaced: at d>=64 it
-            buys more than doubling `n_ess` does, for the same 4N. It still
-            does nothing on `de` or `egwo`. Left False because flipping a
-            default changes every downstream comparison, not because the
-            evidence favours False.
+        opp (str): Opposition applied to the base sample: ``'none'``, ``'standard'``,
+            ``'quasi'`` (QOBL), ``'quasi_reflected'`` (QROBL), ``'centroid'`` (COBL),
+            or ``'generalized'`` (GOBL). ``'none'`` makes this random + empty-space
+            with no opposition stage at all.
+        opp_ess (bool): Legacy/ablation toggle that applies the same opposition
+            transform to the empty-space block, doubling its evaluations.
+            On ``EmptySpaceSearch >= 0.8.4`` (composed static anchor fields and
+            always-on fitness terrain), clean non-doubled budgets (``opp_ess=False``
+            with ``rounds >= 2`` or ``n_ess = 2 * n_pop``) should be preferred over
+            reflecting ESS probes back inward. Ignored when ``opp='none'`` or
+            ``n_ess=0``.
         force_weight (float): How strongly the measured fitness shapes the
             probes, as ESS's `fitness_weight`: uphill motion on the fitness
             terrain is damped and the placement weighs it. Non-negative. Zero
@@ -637,8 +705,8 @@ def oblesa(
         else seed
     )
 
-    if opp not in ("none", "standard", "quasi"):
-        raise ValueError(f"opp must be 'none', 'standard' or 'quasi', got {opp!r}")
+    if opp not in _OPP_MODES:
+        raise ValueError(f"opp must be one of {_OPP_MODES}, got {opp!r}")
     if rounds < 1:
         raise ValueError(f"rounds must be >= 1, got {rounds}")
     if not 0.0 <= diversity_weight <= 1.0:

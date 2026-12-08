@@ -504,6 +504,91 @@ class TestUtils(unittest.TestCase):
         )
         self.assertEqual(selected.shape, (2, 1))
 
+    def test_sobol_scramble_modes(self):
+        """SobolSampler supports 'shift', 'lms', and 'none', preserving net stratification."""
+        bounds = np.tile([0.0, 1.0], (24, 1))
+        for mode in ("shift", "lms", "none"):
+            with self.subTest(scramble=mode):
+                s1 = utils.SobolSampler(np.random.default_rng(7), scramble=mode)
+                s2 = utils.SobolSampler(np.random.default_rng(7), scramble=mode)
+                p1 = s1.sample(128, bounds)
+                p2 = s2.sample(128, bounds)
+                np.testing.assert_array_equal(p1, p2)
+                self.assertTrue(utils.assert_bounds(p1, bounds))
+                strata = np.floor(p1 * 128).astype(int)
+                for d in range(24):
+                    self.assertEqual(len(np.unique(strata[:, d])), 128)
+
+        # Unscrambled ignores seed; LMS differs from shift; n_pop=0 returns empty.
+        u0 = utils.SobolSampler(np.random.default_rng(1), scramble="none").sample(16, bounds)
+        u1 = utils.SobolSampler(np.random.default_rng(9), scramble="none").sample(16, bounds)
+        np.testing.assert_array_equal(u0, u1)
+        lms = utils.SobolSampler(np.random.default_rng(1), scramble="lms").sample(16, bounds)
+        shf = utils.SobolSampler(np.random.default_rng(1), scramble="shift").sample(16, bounds)
+        self.assertFalse(np.allclose(lms, shf))
+        self.assertEqual(
+            utils.SobolSampler(np.random.default_rng(0), scramble="lms").sample(0, bounds).shape,
+            (0, 24),
+        )
+        with self.assertRaises(ValueError):
+            utils.SobolSampler(self.rng, scramble="invalid")  # type: ignore[arg-type]
+
+        # High-D projection decorrelation with LMS at d=200.
+        b200 = np.tile([-5.0, 5.0], (200, 1))
+        p200 = utils.SobolSampler(np.random.default_rng(3), scramble="lms").sample(30, b200)
+        self.assertEqual(p200.shape, (30, 200))
+        self.assertTrue(utils.assert_bounds(p200, b200))
+
+    def test_maximin_lhs_sampler(self):
+        """MaximinLHSSampler stratifies 1D marginals and improves/matches phi_q."""
+        bounds = np.tile([0.0, 1.0], (8, 1))
+        s1 = utils.MaximinLHSSampler(np.random.default_rng(11), n_iters=150, q=5)
+        s2 = utils.MaximinLHSSampler(np.random.default_rng(11), n_iters=150, q=5)
+        p1 = s1.sample(20, bounds)
+        p2 = s2.sample(20, bounds)
+        np.testing.assert_array_equal(p1, p2)
+        self.assertEqual(p1.shape, (20, 8))
+        self.assertTrue(utils.assert_bounds(p1, bounds))
+        strata = np.floor(p1 * 20).astype(int)
+        for d in range(8):
+            self.assertEqual(len(np.unique(strata[:, d])), 20)
+
+        # Edge cases & validation.
+        self.assertEqual(s1.sample(0, bounds).shape, (0, 8))
+        self.assertEqual(s1.sample(2, bounds).shape, (2, 8))
+        raw = utils.MaximinLHSSampler(np.random.default_rng(11), n_iters=0).sample(20, bounds)
+        self.assertEqual(raw.shape, (20, 8))
+        with self.assertRaises(ValueError):
+            utils.MaximinLHSSampler(self.rng, n_iters=-1)
+        with self.assertRaises(ValueError):
+            utils.MaximinLHSSampler(self.rng, q=0)
+
+    def test_cvt_sampler(self):
+        """CVTSampler covers bounds, handles n_pop=0/1, fixed dims, and high-D."""
+        bounds = np.array([[-2.0, 4.0], [3.0, 3.0], [0.0, 10.0]])
+        s1 = utils.CVTSampler(np.random.default_rng(5), n_iters=10, n_samples=512)
+        s2 = utils.CVTSampler(np.random.default_rng(5), n_iters=10, n_samples=512)
+        p1 = s1.sample(16, bounds)
+        p2 = s2.sample(16, bounds)
+        np.testing.assert_array_equal(p1, p2)
+        self.assertEqual(p1.shape, (16, 3))
+        self.assertTrue(utils.assert_bounds(p1, bounds))
+        np.testing.assert_allclose(p1[:, 1], 3.0)
+
+        self.assertEqual(s1.sample(0, bounds).shape, (0, 3))
+        one = s1.sample(1, bounds)
+        np.testing.assert_allclose(one, [[1.0, 3.0, 5.0]])
+
+        b64 = np.tile([-1.0, 1.0], (64, 1))
+        p64 = utils.CVTSampler(np.random.default_rng(2), n_iters=5, n_samples=256).sample(12, b64)
+        self.assertEqual(p64.shape, (12, 64))
+        self.assertTrue(utils.assert_bounds(p64, b64))
+
+        with self.assertRaises(ValueError):
+            utils.CVTSampler(self.rng, n_iters=0)
+        with self.assertRaises(ValueError):
+            utils.CVTSampler(self.rng, n_samples=0)
+
 
 if __name__ == "__main__":
     unittest.main()

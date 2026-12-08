@@ -14,6 +14,7 @@ import inspect
 import logging
 import math
 from collections.abc import Callable
+from typing import Literal
 
 import joblib
 import numpy as np
@@ -321,7 +322,15 @@ for _i in range(max(_SOBOL_SCORE_POINTS)):
 # are the rows built for 16 dimensions plus 84 more. That is what makes a
 # single growing cache deterministic and safe to slice.
 _sobol_directions: list = []
-_sobol_columns: list = []  # the matching coordinates, kept for the greedy score
+_sobol_zcols: dict[int, list[np.ndarray]] = {n: [] for n in _SOBOL_SCORE_POINTS}
+
+
+def _standardize_prefix(col: np.ndarray, n: int) -> np.ndarray:
+    """Zero-mean, unit-L2-norm prefix `col[:n]` for O(d * n) correlation scoring."""
+    v = col[:n]
+    vc = v - v.mean()
+    norm = float(np.linalg.norm(vc))
+    return vc / norm if norm > 0.0 else np.zeros_like(vc)
 
 
 def _sobol_v_row(s: int, a: int, m: list) -> np.ndarray:
@@ -390,31 +399,34 @@ def _sobol_extend(dim: int) -> np.ndarray:
         V = np.zeros(_SOBOL_BITS + 1, dtype=np.uint32)
         for i in range(1, _SOBOL_BITS + 1):
             V[i] = 1 << (_SOBOL_BITS - i)
+        col0 = _sobol_column(V, n_max)
         _sobol_directions.append(V)
-        _sobol_columns.append(_sobol_column(V, n_max))
+        for n in _SOBOL_SCORE_POINTS:
+            _sobol_zcols[n].append(_standardize_prefix(col0, n))
 
     polys = _primitive_polynomials(dim)
     while len(_sobol_directions) < dim:
         d = len(_sobol_directions)  # 0-based index of the dimension being added
         s, a = polys[d - 1]
         rng = np.random.default_rng(0x9E3779B9 ^ d)
-        prev = np.array(_sobol_columns)
+        prev_z = {n: np.vstack(_sobol_zcols[n]) for n in _SOBOL_SCORE_POINTS}
         best_score, best_V, best_col = np.inf, None, None
         for _ in range(_SOBOL_CANDIDATES):
             m = [int(2 * rng.integers(0, 1 << i) + 1) for i in range(s)]
             V = _sobol_v_row(s, a, m)
             col = _sobol_column(V, n_max)
             score = max(
-                float(np.abs(np.corrcoef(
-                    np.vstack([prev[:, :n], col[:n]])) [-1, :-1]).max())
+                float(np.abs(prev_z[n] @ _standardize_prefix(col, n)).max())
                 for n in _SOBOL_SCORE_POINTS
             )
             if score < best_score:
                 best_score, best_V, best_col = score, V, col
                 if score < _SOBOL_GOOD_ENOUGH:
                     break
+        assert best_V is not None and best_col is not None
         _sobol_directions.append(best_V)
-        _sobol_columns.append(best_col)
+        for n in _SOBOL_SCORE_POINTS:
+            _sobol_zcols[n].append(_standardize_prefix(best_col, n))
 
     return np.array(_sobol_directions[:dim])
 
@@ -436,19 +448,52 @@ class SobolSampler(Sampler):
     polynomials that are not primitive over GF(2) and six polynomials were
     reused across up to four dimensions, so above dimension 19 it did not
     describe a Sobol sequence at all.
+
+    Args:
+        rng (np.random.Generator): Centralized random number generator.
+        scramble (Literal["shift", "lms", "none"]): Scrambling mode:
+            ``'shift'`` (default, Cranley-Patterson digital XOR shift),
+            ``'lms'`` (Matoušek lower-triangular binary matrix scrambling + digital shift),
+            or ``'none'`` (deterministic unscrambled sequence).
     """
+
+    def __init__(
+        self,
+        rng: np.random.Generator,
+        *,
+        scramble: Literal["shift", "lms", "none"] = "shift",
+    ):
+        if scramble not in ("shift", "lms", "none"):
+            raise ValueError(f"scramble must be 'shift', 'lms' or 'none', got {scramble!r}")
+        super().__init__(rng)
+        self.scramble = scramble
 
     def sample(self, n_pop: int, bounds: np.ndarray) -> np.ndarray:
         """The first `n_pop` points of the sequence, by Gray-code recursion.
 
-        Deterministic: the same `n_pop` and `dim` always give the same
-        design, which is what makes it a *quasi*-random baseline rather
-        than another random one.
+        Deterministic for ``scramble='none'`` or for a fixed RNG seed;
+        ``scramble='lms'`` applies Matoušek linear matrix scrambling plus
+        digital shift to decorrelate high-dimensional projections while
+        preserving the (t, m, s)-net stratification.
         """
         dim = bounds.shape[0]
+        if n_pop <= 0:
+            return np.empty((0, dim), dtype=float)
         SCALE = 1 << _SOBOL_BITS
 
         V = _sobol_extend(dim)
+        if self.scramble == "lms":
+            shifts = np.arange(_SOBOL_BITS - 1, -1, -1, dtype=np.uint32)
+            diag = np.uint32(1) << shifts
+            low_mask = diag - np.uint32(1)
+            rand_bits = self.rng.integers(0, SCALE, size=(dim, _SOBOL_BITS), dtype=np.uint32)
+            col_mask = diag[None, :] | (rand_bits & low_mask[None, :])
+            v_s = np.zeros_like(V[:, 1:])
+            for k in range(_SOBOL_BITS):
+                bit = (V[:, 1:] >> shifts[k]) & np.uint32(1)
+                v_s ^= np.where(bit != 0, col_mask[:, k : k + 1], np.uint32(0))
+            V = V.copy()
+            V[:, 1:] = v_s
 
         # Gray-code recursion: x_0 = 0 and x_i = x_{i-1} XOR V[c(i-1)], where
         # c(k) is the 1-based index of the rightmost zero bit of k. Deriving
@@ -458,10 +503,13 @@ class SobolSampler(Sampler):
         samples_int = np.zeros((n_pop, dim), dtype=np.uint32)
         x = np.zeros(dim, dtype=np.uint32)
 
-        # Random digital shift (Cranley-Patterson in base 2): preserves the
-        # net property while decorrelating runs, and moves the origin off 0.
-        scramble = self.rng.integers(0, SCALE, size=dim, dtype=np.uint32)
-        samples_int[0] = scramble
+        if self.scramble == "none":
+            scramble_vec = np.zeros(dim, dtype=np.uint32)
+        else:
+            # Random digital shift (Cranley-Patterson in base 2): preserves the
+            # net property while decorrelating runs, and moves the origin off 0.
+            scramble_vec = self.rng.integers(0, SCALE, size=dim, dtype=np.uint32)
+        samples_int[0] = scramble_vec
 
         for i in range(1, n_pop):
             c = 1
@@ -471,7 +519,7 @@ class SobolSampler(Sampler):
                 c += 1
             if c < _SOBOL_BITS:
                 x ^= V[:, c]
-            samples_int[i] = x ^ scramble
+            samples_int[i] = x ^ scramble_vec
 
         return self._scale_to_bounds(samples_int / float(SCALE), bounds)
 
@@ -531,6 +579,144 @@ class ChaoticSampler(Sampler):
             samples[i] = x
 
         return self._scale_to_bounds(samples, bounds)
+
+
+class MaximinLHSSampler(Sampler):
+    """Maximin Latin Hypercube Sampler in pure NumPy.
+
+    Starts from a stratified Latin Hypercube and refines it via Morris-Mitchell
+    ``phi_q`` coordinate-exchange swaps to maximize pairwise separation while
+    preserving exact 1D marginal stratification.
+
+    Args:
+        rng (np.random.Generator): Centralized random number generator.
+        n_iters (int): Number of coordinate-exchange iterations (``>= 0``).
+        q (int): Morris-Mitchell exponent ``q`` (``>= 1``).
+    """
+
+    def __init__(self, rng: np.random.Generator, *, n_iters: int = 200, q: int = 5):
+        if n_iters < 0:
+            raise ValueError(f"n_iters must be >= 0, got {n_iters}")
+        if q < 1:
+            raise ValueError(f"q must be >= 1, got {q}")
+        super().__init__(rng)
+        self.n_iters = int(n_iters)
+        self.q = int(q)
+
+    def sample(self, n_pop: int, bounds: np.ndarray) -> np.ndarray:
+        """Generate `n_pop` maximin-optimized Latin Hypercube samples within `bounds`."""
+        dim = bounds.shape[0]
+        if n_pop <= 0:
+            return np.empty((0, dim), dtype=float)
+
+        u = np.empty((n_pop, dim), dtype=float)
+        step = 1.0 / n_pop
+        base = np.arange(n_pop, dtype=float) * step
+        for d in range(dim):
+            pts = base + self.rng.uniform(0.0, step, size=n_pop)
+            self.rng.shuffle(pts)
+            u[:, d] = pts
+
+        if n_pop <= 2 or self.n_iters == 0 or dim == 0:
+            return self._scale_to_bounds(u, bounds)
+
+        diff = u[:, None, :] - u[None, :, :]
+        d2 = np.sum(diff * diff, axis=2) / float(dim)
+        np.fill_diagonal(d2, np.inf)
+        half_q = -0.5 * float(self.q)
+        eps = 1e-12
+        phi_mat = np.where(np.isfinite(d2), (d2 + eps) ** half_q, 0.0)
+
+        for _ in range(self.n_iters):
+            d = int(self.rng.integers(0, dim))
+            i = int(self.rng.integers(0, n_pop))
+            j = int(self.rng.integers(0, n_pop - 1))
+            if j >= i:
+                j += 1
+
+            col_d = u[:, d]
+            delta_d = ((col_d[j] - col_d) ** 2 - (col_d[i] - col_d) ** 2) / float(dim)
+            new_d2_i = np.maximum(d2[i] + delta_d, 0.0)
+            new_d2_j = np.maximum(d2[j] - delta_d, 0.0)
+            new_d2_i[i] = np.inf
+            new_d2_i[j] = d2[i, j]
+            new_d2_j[j] = np.inf
+            new_d2_j[i] = d2[j, i]
+
+            new_phi_i = np.where(np.isfinite(new_d2_i), (new_d2_i + eps) ** half_q, 0.0)
+            new_phi_j = np.where(np.isfinite(new_d2_j), (new_d2_j + eps) ** half_q, 0.0)
+            delta = float((new_phi_i.sum() - phi_mat[i].sum()) + (new_phi_j.sum() - phi_mat[j].sum()))
+            if delta < 0.0:
+                u[i, d], u[j, d] = u[j, d], u[i, d]
+                d2[i] = new_d2_i
+                d2[:, i] = new_d2_i
+                d2[j] = new_d2_j
+                d2[:, j] = new_d2_j
+                phi_mat[i] = new_phi_i
+                phi_mat[:, i] = new_phi_i
+                phi_mat[j] = new_phi_j
+                phi_mat[:, j] = new_phi_j
+
+        return self._scale_to_bounds(u, bounds)
+
+
+class CVTSampler(Sampler):
+    """High-dimensional sampling-based Centroidal Voronoi Tessellation (CVT) Sampler.
+
+    Runs Monte-Carlo Lloyd's algorithm in ``[0, 1]^D`` starting from a stratified
+    Latin Hypercube, iteratively moving each generator toward the centroid of its
+    sampled Voronoi cell.
+
+    Args:
+        rng (np.random.Generator): Centralized random number generator.
+        n_iters (int): Number of Lloyd iterations (``>= 1``).
+        n_samples (int): Minimum Monte-Carlo probes per iteration (``>= 1``).
+    """
+
+    def __init__(self, rng: np.random.Generator, *, n_iters: int = 20, n_samples: int = 2048):
+        if n_iters < 1:
+            raise ValueError(f"n_iters must be >= 1, got {n_iters}")
+        if n_samples < 1:
+            raise ValueError(f"n_samples must be >= 1, got {n_samples}")
+        super().__init__(rng)
+        self.n_iters = int(n_iters)
+        self.n_samples = int(n_samples)
+
+    def sample(self, n_pop: int, bounds: np.ndarray) -> np.ndarray:
+        """Generate `n_pop` CVT-relaxed samples within `bounds`."""
+        dim = bounds.shape[0]
+        if n_pop <= 0:
+            return np.empty((0, dim), dtype=float)
+        if n_pop == 1:
+            return self._scale_to_bounds(np.full((1, dim), 0.5), bounds)
+
+        unit_bounds = np.tile([0.0, 1.0], (dim, 1))
+        centers = HLCSampler(self.rng).sample(n_pop, unit_bounds)
+        total_probes = max(self.n_samples, 32 * n_pop)
+        chunk_size = 2048
+
+        for _ in range(self.n_iters):
+            c_norm2 = np.sum(centers * centers, axis=1)
+            sums = np.zeros((n_pop, dim), dtype=float)
+            counts = np.zeros(n_pop, dtype=int)
+
+            for start in range(0, total_probes, chunk_size):
+                m = min(chunk_size, total_probes - start)
+                probes = self.rng.uniform(0.0, 1.0, size=(m, dim))
+                dists = c_norm2[None, :] - 2.0 * (probes @ centers.T)
+                labels = np.argmin(dists, axis=1)
+                if n_pop <= 256:
+                    w = np.zeros((n_pop, m), dtype=float)
+                    w[labels, np.arange(m)] = 1.0
+                    sums += w @ probes
+                else:
+                    np.add.at(sums, labels, probes)
+                counts += np.bincount(labels, minlength=n_pop)
+
+            mask = counts > 0
+            centers[mask] = sums[mask] / counts[mask, None]
+
+        return self._scale_to_bounds(centers, bounds)
 
 
 def assert_bounds(solution: np.ndarray, bounds: np.ndarray) -> bool:

@@ -78,6 +78,9 @@ OPTIMIZERS = {
 INITIALIZERS = {
     "opposition_based": init.opposition_based,
     "quasi_opposition_based": init.quasi_opposition_based,
+    "quasi_reflected_opposition_based": init.quasi_reflected_opposition_based,
+    "generalized_opposition_based": init.generalized_opposition_based,
+    "centroid_opposition_based": init.centroid_opposition_based,
     "oblesa": init.oblesa,
 }
 
@@ -105,6 +108,19 @@ class TestEvaluationGroups(unittest.TestCase):
                 rec = _Recorder()
                 fn(rec, self._bounds(), n_pop=N_POP, seed=0)
                 self.assertEqual(sorted(set(rec.batches)), [N_POP])
+
+    def test_obl_n_rounds_evaluates_in_n_pop_groups(self):
+        for fn in (
+            init.opposition_based,
+            init.quasi_opposition_based,
+            init.quasi_reflected_opposition_based,
+            init.generalized_opposition_based,
+            init.centroid_opposition_based,
+        ):
+            with self.subTest(initializer=fn.__name__):
+                rec = _Recorder()
+                fn(rec, self._bounds(), n_pop=N_POP, seed=0, n_rounds=2)
+                self.assertEqual(rec.batches, [N_POP] * 4)
 
     def test_cs_is_the_documented_exception(self):
         """`cs` evaluates a partial population, on purpose.

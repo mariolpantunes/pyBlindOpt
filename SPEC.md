@@ -2,7 +2,7 @@
 
 This document defines the public contracts and APIs for:
 1. The **fixed `n_pop` batch evaluation invariant** (required by live neuro-evolution demos).
-2. **`pyBlindOpt.init.oblesa`** (aligned with `EmptySpaceSearch >= 0.8.2` and `torann >= 0.8.1`).
+2. **`pyBlindOpt.init.oblesa`** (aligned with `EmptySpaceSearch >= 0.8.4` and `torann >= 0.9.0`).
 3. **`pyBlindOpt.callback.EmptySpaceMutation`** (ESS-guided worst-fraction replacement callback).
 4. **Measured performance profile and open bottlenecks/issues.**
 
@@ -18,9 +18,11 @@ evaluating in fixed batches of `n_pop` rows is **part of the specification, not 
   exactly `n_pop` rows (`X.shape == (n_pop, D)`). Multi-batch methods (e.g. `hho`, `de`
   with `variant='code'`) make multiple `n_pop`-sized calls rather than one `k * n_pop` call
   or row-by-row calls. Verified by `test/test_eval_groups.py`.
-- **Initializers:** `opposition_based`, `quasi_opposition_based`, and `oblesa` slice every
-  objective evaluation into exact `n_pop`-row chunks. `oblesa` rejects any `(n_ess, opp_ess)`
-  combination whose probe block is not a multiple of `n_pop` up front (`ValueError`).
+- **Initializers:** `opposition_based`, `quasi_opposition_based`, `quasi_reflected_opposition_based`,
+  `generalized_opposition_based`, `centroid_opposition_based`, and `oblesa` slice every
+  objective evaluation into exact `n_pop`-row chunks (including when `n_rounds > 1`). `oblesa`
+  rejects any `(n_ess, opp_ess)` combination whose probe block is not a multiple of `n_pop` up
+  front (`ValueError`).
 - **Documented Exceptions (explicitly declared, not regressions):**
   - `cuckoo_search` (`cs`): its abandonment step evaluates only the abandoned subset
     (`pa * n_pop` rows); padding to `n_pop` would waste ~60% of evaluations.
@@ -29,6 +31,28 @@ evaluating in fixed batches of `n_pop` rows is **part of the specification, not 
   - `Optimizer._process_callbacks` with partial-population mutations (such as
     `EmptySpaceMutation` with `fraction < 1.0`): re-evaluates only the `m < n_pop` modified
     rows (see Issue 1 below).
+
+---
+
+## 1.5 Sampler vs. Initializer Placement Criterion (Pure-NumPy Policy)
+
+All samplers and initializers in `pyBlindOpt` are implemented in **pure NumPy** (avoiding heavy
+dependencies such as SciPy) and placed according to whether they evaluate an objective:
+
+1. **`ess.samplers` / `ess.baseline` (upstream permanent home for objective-free geometry):**
+   Purely geometric, quasi-random, or space-filling generators on $[0, 1]^D$ that **never** call
+   an objective function ($1N$ budget): `UniformSampler`, `HLCSampler`, `MaximinLHSSampler`
+   (Morris-Mitchell $\phi_q$ coordinate exchange), `SobolSampler` (with Matoušek `scramble='lms'`
+   linear matrix scrambling + digital shift), `ChaoticSampler`, and `CVTSampler` (high-$D$
+   sampling-based Monte-Carlo Lloyd CVT). Until consolidated upstream in `ess` (`mariolpantunes/ess#9`),
+   they live in `pyBlindOpt.utils`.
+2. **`pyBlindOpt.utils` (`Sampler` hierarchy):** Objective-free `sample(n_pop, bounds) -> (n_pop, D)`
+   samplers (and future thin adapters over `ess.samplers`).
+3. **`pyBlindOpt.init` (objective-aware initializers):** Any method that evaluates `objective`
+   (strictly in `n_pop`-row batches) and selects `n_pop` survivors from a $kN$ pool ($k \ge 2$):
+   `opposition_based` (OBL), `quasi_opposition_based` (QOBL), `quasi_reflected_opposition_based`
+   (QROBL), `generalized_opposition_based` (GOBL), `centroid_opposition_based` (COBL),
+   `round_init`, and `oblesa` (all OBL helpers accept `n_rounds >= 1` for budget-matched $2kN$ pools).
 
 ---
 
@@ -72,11 +96,17 @@ oblesa(
 4. Select `n_pop` rows via `utils.select_indices(..., selection=selection, diversity_weight=diversity_weight)`.
 5. Total evaluations are deterministic up front via `oblesa_pool_size(n_pop, n_ess=..., rounds=..., opp=..., opp_ess=...)`.
 
-### Validation & ESS 0.8.2 Mapping
-- `opp in {'none', 'standard', 'quasi'}`, `rounds >= 1`, `0 <= diversity_weight <= 1`,
-  `force_weight >= 0`, `k_cand >= 1`, `n_pop >= 1`, `n_ess >= 0`.
+### Validation & ESS >= 0.8.4 Mapping
+- `opp in {'none', 'standard', 'quasi', 'quasi_reflected', 'centroid', 'generalized'}`,
+  `rounds >= 1`, `0 <= diversity_weight <= 1`, `force_weight >= 0`, `k_cand >= 1`,
+  `n_pop >= 1`, `n_ess >= 0`.
 - `(n_ess * (2 if opp_ess and opp != 'none' else 1)) % n_pop == 0`.
-- Default engine (`_ess_engine`) forwards to `ess.esa`:
+- On `EmptySpaceSearch >= 0.8.4` (composed static anchor fields + always-on fitness terrain),
+  `opp_ess=True` (doubling ESS probes via opposition) is kept as a legacy/ablation option;
+  clean non-doubled budgets (`opp_ess=False` with `rounds >= 2` or `n_ess = 2 * n_pop`) are the
+  preferred 4N/3N configurations.
+- Default engine (`_ess_engine`) strips fixed (`bounds[:, 0] == bounds[:, 1]`) dimensions before
+  calling `ess.esa` and forwards:
   - `scores` -> `fitness` (lower = better; non-finite entries replaced by worst finite score,
     or `None` if all non-finite).
   - `force_weight` -> `fitness_weight`, `k_cand` -> `init_pool`, plus `p`, `search_mode`,
@@ -194,4 +224,4 @@ EmptySpaceMutation(
 | 3 | **Algorithm** | In ESS 0.8.2, `fitness_weight` saturates above `1 / trust` for uphill damping and above `PLACEMENT_WEIGHT_CAP = 0.5` during placement. | **Measured** in `oblesa-fact` (job `21181`): `opp_ess=True` with `force_weight=0.25–0.5, diversity_weight=0.0–0.1` achieves top rank (`16.61`, `56.8%` vs `qobl`). |
 | 4 | **Performance** | `ess.esa` `setup_s` (~45% of wall time at `d=100`, `32.8 ms`) and `force_s` (~22%, `15.6 ms`) dominate `oblesa` wall time, and multi-round `oblesa` pays this serially per round. | Upstream ESS/torann optimization (index reuse across rounds or faster `InverseDistance` LOO fit); within `pyBlindOpt`, `k_cand=64` already avoids the 4.5–7x cost of large pools. |
 | 5 | **Performance** | `_sample_anchors` toroidal FPS takes `~15–17 ms` at `N=2000..5000, d=30, anchors=120`. | Bounded by the `max(1024, 8 * m)` candidate cap and `p == 1.0` power-skip fast path; further speedup requires incremental anchor maintenance or compiled toroidal FPS. |
-| 6 | **Edge Case** | `oblesa` forwards `bounds` directly to `ess.esa`, which fails on zero-width (fixed) dimensions (`bounds[:, 0] == bounds[:, 1]`), unlike `EmptySpaceMutation` which strips fixed dims. | Strip and restore fixed dimensions in `_ess_engine` if fixed-parameter domains are needed in `oblesa`. |
+| 6 | **Edge Case** | `oblesa` forwards `bounds` directly to `ess.esa`, which failed on zero-width (fixed) dimensions (`bounds[:, 0] == bounds[:, 1]`), unlike `EmptySpaceMutation` which strips fixed dims. | **Resolved** in `_ess_engine` (strips and restores fixed dimensions) and `ess >= 0.8.4`. |
