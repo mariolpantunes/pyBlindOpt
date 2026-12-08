@@ -29,6 +29,7 @@ import pyBlindOpt.hc as hc
 import pyBlindOpt.init as init
 import pyBlindOpt.pso as pso
 import pyBlindOpt.utils as utils
+from pyBlindOpt.callback import EmptySpaceMutation, StagnationTrigger
 
 LANDSCAPES = [
     "sphere",
@@ -71,6 +72,18 @@ ARM_BUDGETS: dict[str, int] = {
     "ob4_rand_null": 4,
 }
 
+MUTATION_ARMS: dict[str, str] = {
+    "mut_env": "random",
+    "comb_ob4_qobl_env": "ob4_qobl_r2_fw1.0",
+    "comb_ob4_mlhs_env": "ob4_mlhs_r2",
+    "comb_ob4_none_env": "ob4_none_r3",
+}
+
+ALL_ARM_BUDGETS: dict[str, int] = {
+    **ARM_BUDGETS,
+    **{k: ARM_BUDGETS[v] for k, v in MUTATION_ARMS.items()},
+}
+
 
 def _make_objective(name: str, dim: int, shift: np.ndarray):
     if name == "ellipsoid":
@@ -111,30 +124,46 @@ def _random4x(f, bounds: np.ndarray, n_pop: int, seed: int) -> np.ndarray:
 
 
 def _run_optimizer(
-    opt_name: str, objective, bounds: np.ndarray, pop: np.ndarray, n_pop: int, n_iter: int, seed: int
+    opt_name: str,
+    objective,
+    bounds: np.ndarray,
+    pop: np.ndarray,
+    n_pop: int,
+    n_iter: int,
+    seed: int,
+    callbacks: list | None = None,
 ) -> float:
+    cbs = callbacks or []
     p_copy = pop.copy()
     if opt_name == "hc":
         _, best = hc.hill_climbing(
-            objective, bounds, population=p_copy, n_pop=n_pop, n_iter=n_iter, step_size=0.2, seed=seed
+            objective, bounds, population=p_copy, n_pop=n_pop, n_iter=n_iter,
+            step_size=0.2, callback=cbs, seed=seed,
         )
     elif opt_name == "ga":
-        _, best = ga.genetic_algorithm(objective, bounds, population=p_copy, n_pop=n_pop, n_iter=n_iter, seed=seed)
+        _, best = ga.genetic_algorithm(
+            objective, bounds, population=p_copy, n_pop=n_pop, n_iter=n_iter,
+            callback=cbs, seed=seed,
+        )
     elif opt_name == "pso":
         _, best = pso.particle_swarm_optimization(
-            objective, bounds, population=p_copy, n_pop=n_pop, n_iter=n_iter, seed=seed
+            objective, bounds, population=p_copy, n_pop=n_pop, n_iter=n_iter,
+            callback=cbs, seed=seed,
         )
     elif opt_name == "gwo":
         _, best = gwo.grey_wolf_optimization(
-            objective, bounds, population=p_copy, n_pop=n_pop, n_iter=n_iter, seed=seed
+            objective, bounds, population=p_copy, n_pop=n_pop, n_iter=n_iter,
+            callback=cbs, seed=seed,
         )
     elif opt_name == "de":
         _, best = de.differential_evolution(
-            objective, bounds, population=p_copy, n_pop=n_pop, n_iter=n_iter, variant="best/1/bin", seed=seed
+            objective, bounds, population=p_copy, n_pop=n_pop, n_iter=n_iter,
+            variant="best/1/bin", callback=cbs, seed=seed,
         )
     elif opt_name == "aca":
         _, best = aca.andean_condor_algorithm(
-            objective, bounds, population=p_copy, n_pop=n_pop, n_iter=n_iter, seed=seed
+            objective, bounds, population=p_copy, n_pop=n_pop, n_iter=n_iter,
+            callback=cbs, seed=seed,
         )
     elif opt_name == "jade":
         _, best = de.differential_evolution(
@@ -147,6 +176,7 @@ def _run_optimizer(
             parent_selection="tournament",
             policy="jade",
             p=0.1,
+            callback=cbs,
             seed=seed,
         )
     else:
@@ -328,7 +358,35 @@ def _run_cell(task: tuple[str, int, int, list[str], int, int]) -> list[dict]:
                 "init_evals": init_evals[arm_name],
                 "init_best": init_bests[arm_name],
                 "final_best": best,
+                "mut_events": 0,
+                "mut_replaced": 0,
                 "init_ms": init_ms[arm_name],
+                "opt_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            })
+        for arm_name, base_arm in MUTATION_ARMS.items():
+            cb = EmptySpaceMutation(
+                bounds,
+                trigger=StagnationTrigger(patience=10, cooldown=5, warmup=1),
+                scope="envelope",
+                envelope_pad=0.25,
+                accept="better",
+                seed=seed + 1000,
+            )
+            t0 = time.perf_counter()
+            best = _run_optimizer(opt_name, f, bounds, pops[base_arm], n_pop, n_iter, seed + 500, [cb])
+            rows.append({
+                "optimizer": opt_name,
+                "function": fn_name,
+                "dim": dim,
+                "seed": seed,
+                "arm": arm_name,
+                "budget_mult": ARM_BUDGETS[base_arm],
+                "init_evals": init_evals[base_arm],
+                "init_best": init_bests[base_arm],
+                "final_best": best,
+                "mut_events": cb.events,
+                "mut_replaced": cb.replaced,
+                "init_ms": init_ms[base_arm],
                 "opt_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             })
     return rows
@@ -363,7 +421,7 @@ def _format_block(title: str, cells: list[dict[str, dict]], arms: list[str], ref
         w, lo = w_ref[a], l_ref[a]
         wp = 100.0 * w / max(1, w + lo)
         lines.append(
-            f"  {a:18s} | b={ARM_BUDGETS[a]}N | rank={rank_sum[a]/n_cells:5.2f} "
+            f"  {a:18s} | b={ALL_ARM_BUDGETS[a]}N | rank={rank_sum[a]/n_cells:5.2f} "
             f"| vs_{ref}={w:4d}W/{lo:4d}L ({wp:5.1f}%) "
             f"| med_ratio={float(np.median(ratios[a])):.4f} | med_ms={float(np.median(init_times[a])):6.2f}"
         )
@@ -395,13 +453,20 @@ def _write_summary(rows: list[dict], out_path: str) -> None:
     for r in rows:
         cells_map[(r["optimizer"], r["function"], r["dim"], r["seed"])][r["arm"]] = r
     cells = list(cells_map.values())
-    all_arms = list(ARM_BUDGETS)
+    all_arms = list(ALL_ARM_BUDGETS)
     lines = _format_block("OVERALL LEADERBOARD", cells, all_arms, "random")
 
     for b_mult, ref in ((1, "random"), (2, "qobl"), (3, "ob3_qobl_fw1.0"), (4, "qobl4x")):
         sub_arms = [a for a, bm in ARM_BUDGETS.items() if bm == b_mult]
         lines.append("")
         lines.extend(_format_block(f"BUDGET {b_mult}N", cells, sub_arms, ref))
+
+    mut_block = [
+        "random", "qobl4x", "mut_env", "ob4_qobl_r2_fw1.0", "comb_ob4_qobl_env",
+        "ob4_mlhs_r2", "comb_ob4_mlhs_env", "ob4_none_r3", "comb_ob4_none_env",
+    ]
+    lines.append("")
+    lines.extend(_format_block("MUTATION & COMBINED", cells, mut_block, "random"))
 
     dims = sorted({r["dim"] for r in rows})
     for d in dims:
@@ -419,6 +484,11 @@ def _write_summary(rows: list[dict], out_path: str) -> None:
         ("ob4_qobl_r2_fw1.0", "ob4_rand_null"),
         ("ob4_mlhs_r2", "ob4_qobl_r2_fw1.0"),
         ("ob4_sobol_r2", "ob4_qobl_r2_fw1.0"),
+        ("mut_env", "random"),
+        ("comb_ob4_qobl_env", "ob4_qobl_r2_fw1.0"),
+        ("comb_ob4_mlhs_env", "ob4_mlhs_r2"),
+        ("comb_ob4_none_env", "ob4_none_r3"),
+        ("comb_ob4_qobl_env", "qobl4x"),
     ]))
 
     text = "\n".join(lines) + "\n"
@@ -443,7 +513,7 @@ def main() -> None:
     n_pop, n_iter = (12, 20) if args.smoke else (30, 500)
 
     tasks = [(fn, d, s, opts, n_pop, n_iter) for fn in funcs for d in dims for s in seeds]
-    print(f"Running {len(tasks)} sota-oblesa cells ({len(ARM_BUDGETS)} arms x {len(opts)} opts) on {args.jobs} workers...", flush=True)
+    print(f"Running {len(tasks)} sota-oblesa cells ({len(ALL_ARM_BUDGETS)} arms x {len(opts)} opts) on {args.jobs} workers...", flush=True)
     with multiprocessing.get_context("spawn").Pool(args.jobs) as pool:
         nested = pool.map(_run_cell, tasks, chunksize=max(1, len(tasks) // (args.jobs * 4)))
     rows = [r for batch in nested for r in batch]
