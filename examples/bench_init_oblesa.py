@@ -950,6 +950,12 @@ def initial_population(arm, objective, bounds, n_pop, rng, stats=None, info=None
                 f"arm {arm!r} sets {retired}, which oblesa no longer accepts "
                 "(EmptySpaceSearch 0.8); those rows are historical, re-run "
                 "them against the commit that measured them")
+        if kw.pop("opp_ess", False):
+            raise ValueError(
+                f"arm {arm!r} sets opp_ess=True, which was retired on "
+                "EmptySpaceSearch >= 0.8.4; re-run historical rows against "
+                "the commit that measured them"
+            )
         if stats is not None and arm in ENGINE_LABEL:
             stats["engine"] = ENGINE_LABEL[arm]
         if info is not None:
@@ -957,8 +963,7 @@ def initial_population(arm, objective, bounds, n_pop, rng, stats=None, info=None
                 n_pop,
                 n_ess=kw.get("n_ess"),
                 rounds=kw.get("rounds", 1),
-                opp=kw.get("opp", "quasi"),
-                opp_ess=kw.get("opp_ess", False))
+                opp=kw.get("opp", "quasi"))
         return init.oblesa(objective, bounds, n_pop=n_pop, seed=rng, **kw)
     raise ValueError(f"unknown arm {arm!r}")
 
@@ -1357,8 +1362,7 @@ def init_cost(arm, n_pop):
             n_pop,
             n_ess=max(1, round(mult * n_pop)),
             rounds=kw.get("rounds", 1),
-            opp=kw.get("opp", "quasi"),
-            opp_ess=kw.get("opp_ess", False))
+            opp=kw.get("opp", "quasi"))
     raise ValueError(f"unknown arm {arm!r}")
 
 

@@ -488,7 +488,6 @@ def oblesa_pool_size(
     n_ess: int | None = None,
     rounds: int = 1,
     opp: str = "quasi",
-    opp_ess: bool = False,
 ) -> int:
     """
     How many points `oblesa` will evaluate, from the knobs alone.
@@ -505,8 +504,8 @@ def oblesa_pool_size(
             zero disables the stage.
         rounds (int): How many times the empty-space stage runs. The defaults
             here mirror `oblesa`'s, so calling both bare describes one run.
-        opp (str): 'none', 'standard' or 'quasi'.
-        opp_ess (bool): Whether each probe block is opposed as well.
+        opp (str): 'none', 'standard', 'quasi', 'quasi_reflected', 'centroid',
+            or 'generalized'.
 
     Returns:
         int: Total points evaluated, which is also the pool `selection` picks
@@ -516,8 +515,7 @@ def oblesa_pool_size(
     n_ess = n_pop if n_ess is None else int(n_ess)
     if n_ess <= 0:
         return block
-    per_round = n_ess * (2 if (opp_ess and opp != "none") else 1)
-    return block + rounds * per_round
+    return block + rounds * n_ess
 
 
 def oblesa(
@@ -528,7 +526,6 @@ def oblesa(
     n_pop: int = 30,
     selection: str = "best",
     opp: str = "quasi",
-    opp_ess: bool = False,
     force_weight: float = 1.0,
     seed: int | np.random.Generator | None = None,
     n_jobs: int = 1,
@@ -558,12 +555,11 @@ def oblesa(
         A      <- P_0 u P_obl                            (the anchors)
         repeat `rounds` times:
             P_ess  <- probe empty space in A   `engine`  n_ess points
-            P_eop  <- oppose(P_ess)            `opp_ess` n_ess points
-            A      <- A u P_ess u P_eop                  (now measured)
+            A      <- A u P_ess                          (now measured)
         return select(A)                       `selection`
 
-    so the candidate pool is `2 * n_pop + rounds * 2 * n_ess` at most: 2N for
-    plain OBL (`n_ess=0`), the paper's 3N by default, 4N with `opp_ess=True`.
+    so the candidate pool is `2 * n_pop + rounds * n_ess` at most: 2N for
+    plain OBL (`n_ess=0`), the paper's 3N by default (`rounds=1`).
 
     **How much of the empty-space block survives is a selection question,
     not a reserved-slot one.** The empty-space candidates are probes: one that
@@ -589,13 +585,6 @@ def oblesa(
             ``'quasi'`` (QOBL), ``'quasi_reflected'`` (QROBL), ``'centroid'`` (COBL),
             or ``'generalized'`` (GOBL). ``'none'`` makes this random + empty-space
             with no opposition stage at all.
-        opp_ess (bool): Legacy/ablation toggle that applies the same opposition
-            transform to the empty-space block, doubling its evaluations.
-            On ``EmptySpaceSearch >= 0.8.4`` (composed static anchor fields and
-            always-on fitness terrain), clean non-doubled budgets (``opp_ess=False``
-            with ``rounds >= 2`` or ``n_ess = 2 * n_pop``) should be preferred over
-            reflecting ESS probes back inward. Ignored when ``opp='none'`` or
-            ``n_ess=0``.
         force_weight (float): How strongly the measured fitness shapes the
             probes, as ESS's `fitness_weight`: uphill motion on the fitness
             terrain is damped and the placement weighs it. Non-negative. Zero
@@ -606,12 +595,12 @@ def oblesa(
         n_ess (int | None): Size of the empty-space block. Defaults to `n_pop`.
             Zero disables the stage, reducing this to OBL under `selection`.
 
-            Must be a whole number of populations -- `n_ess`, or `2 * n_ess`
-            when `opp_ess` is set, has to divide by `n_pop`. Every objective
-            call this function makes is exactly `n_pop` rows, and a block that
-            does not divide evenly leaves a short final call, which breaks
-            callers whose objective is sized for a fixed batch. Rejected up
-            front rather than left to surface as an odd-shaped call.
+            Must be a whole number of populations -- `n_ess` has to divide by
+            `n_pop`. Every objective call this function makes is exactly
+            `n_pop` rows, and a block that does not divide evenly leaves a
+            short final call, which breaks callers whose objective is sized
+            for a fixed batch. Rejected up front rather than left to surface
+            as an odd-shaped call.
         rounds (int): How many times the empty-space stage runs, each round
             probing against everything the previous rounds placed **and
             measured**. `rounds=1` is the single-pass pipeline.
@@ -742,16 +731,12 @@ def oblesa(
     # The batch invariant, enforced rather than hoped for. Every objective
     # call below is a slice of `n_pop` rows, so a probe block that is not a
     # whole number of populations leaves a short final call -- which breaks
-    # callers whose objective is sized for a fixed batch. `opp_ess` doubles
-    # the block, so it can mask the problem for some `n_ess` and expose it
-    # for others; that is worse than failing, so both are checked together.
-    probe_block = n_ess * (2 if (opp_ess and opp != "none") else 1)
-    if probe_block % n_pop:
+    # callers whose objective is sized for a fixed batch.
+    if n_ess % n_pop:
         raise ValueError(
             f"the empty-space block must be a whole number of populations so "
-            f"every objective call is exactly n_pop rows: n_ess={n_ess}"
-            + (" doubled by opp_ess" if probe_block != n_ess else "")
-            + f" gives {probe_block}, which is not a multiple of n_pop={n_pop}"
+            f"every objective call is exactly n_pop rows: n_ess={n_ess} "
+            f"is not a multiple of n_pop={n_pop}"
         )
 
     # One call per `n_pop` rows, never a bigger block. Every optimizer here
@@ -797,9 +782,6 @@ def oblesa(
             # standing as the sampler's own points.
             eng_kw["scores"] = scores
         emp_pop = probe(population, bounds, n=n_ess, seed=rng, **eng_kw)
-
-        if opp_ess and opp != "none" and emp_pop.shape[0]:
-            emp_pop = np.vstack((emp_pop, _oppose(emp_pop, bounds, opp, rng)))
 
         emp_scores = np.concatenate([
             utils.compute_objective(emp_pop[i:i + n_pop], objective, n_jobs)

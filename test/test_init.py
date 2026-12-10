@@ -694,14 +694,13 @@ class TestOblesaSelectionPlumbing(unittest.TestCase):
         """
         Pool size must be readable off the knobs, not discovered by running.
 
-        `2 * n_pop + 2 * n_ess` at most: 2N for plain OBL, the paper's 3N by
-        default, 4N with `opp_ess=True`, and N with no opposition at all.
+        `2 * n_pop + n_ess` at most: 2N for plain OBL, the paper's 3N by
+        default, and N with no opposition at all.
         """
         cases = {
             (): 30,                                   # default: 2N + 1 round
             (("rounds", 1),): 30,                     # the default, spelled
             (("rounds", 3),): 50,                     # three rounds: 2N + 3N
-            (("rounds", 1), ("opp_ess", True)): 40,   # probes opposed too: 4N
             (("n_ess", 0),): 20,                      # OBL: 2N, rounds are free
             (("rounds", 1), ("n_ess", 20)): 40,       # oversized probe block
             (("opp", "none"), ("n_ess", 0)): 10,      # bare sample
@@ -712,7 +711,7 @@ class TestOblesaSelectionPlumbing(unittest.TestCase):
             self.assertEqual(
                 init.oblesa_pool_size(
                     10, **{k: v for k, v in d.items()
-                           if k in ("n_ess", "rounds", "opp", "opp_ess")}),
+                           if k in ("n_ess", "rounds", "opp")}),
                 expected, f"knobs={d}")
             # The prediction is only worth having if it matches a real run.
             # Every point in the pool is evaluated exactly once, so the
@@ -815,7 +814,7 @@ class TestEvaluationGroupContract(unittest.TestCase):
         # is what a type checker cannot verify.
         for label, batches in (
             ("default", self._batches_for()),
-            ("opp_ess", self._batches_for(opp_ess=True)),
+            ("rounds=2", self._batches_for(rounds=2)),
             ("n_ess=2N", self._batches_for(n_ess=60)),
         ):
             with self.subTest(case=label):
@@ -837,21 +836,17 @@ class TestEvaluationGroupContract(unittest.TestCase):
         Every case above happens to divide evenly. When `n_ess` is not a whole
         number of populations the final slice is short -- `n_pop=30, n_ess=45`
         used to evaluate in groups of [30, 15] -- which is exactly the batch
-        break this class exists to prevent. `opp_ess` doubles the block, so it
-        masked the fault for some `n_ess` and exposed it for others; both are
-        pinned here so the flag cannot hide it again.
+        break this class exists to prevent.
         """
-        for n_ess, opp_ess in ((45, False), (15, False), (15, True), (45, True)):
-            block = n_ess * (2 if opp_ess else 1)
-            with self.subTest(n_ess=n_ess, opp_ess=opp_ess):
-                if block % 30:
+        for n_ess in (15, 45, 30, 60):
+            with self.subTest(n_ess=n_ess):
+                if n_ess % 30:
                     with self.assertRaises(ValueError) as cm:
-                        self._batches_for(n_ess=n_ess, opp_ess=opp_ess)
+                        self._batches_for(n_ess=n_ess)
                     self.assertIn("n_pop", str(cm.exception))
                 else:
                     self.assertEqual(
-                        sorted(set(self._batches_for(
-                            n_ess=n_ess, opp_ess=opp_ess))), [30])
+                        sorted(set(self._batches_for(n_ess=n_ess))), [30])
 
     def test_grouping_does_not_change_the_result(self):
         """A contract repair, not a numerical one: same rows, same scores."""
@@ -890,12 +885,10 @@ class TestOblesaRounds(unittest.TestCase):
 
     def test_each_round_adds_its_own_block_to_the_pool(self):
         for rounds in (1, 2, 4):
-            for opp_ess in (False, True):
-                per_round = 8 * (2 if opp_ess else 1)
-                self.assertEqual(
-                    init.oblesa_pool_size(8, rounds=rounds, opp_ess=opp_ess),
-                    2 * 8 + rounds * per_round,
-                    f"rounds={rounds} opp_ess={opp_ess}")
+            self.assertEqual(
+                init.oblesa_pool_size(8, rounds=rounds),
+                2 * 8 + rounds * 8,
+                f"rounds={rounds}")
 
     def test_rounds_do_nothing_without_an_empty_space_stage(self):
         """`n_ess=0` removes the stage, so repeating it must stay free."""
@@ -935,7 +928,7 @@ class TestOblesaRounds(unittest.TestCase):
             widths.append(X.shape[0])
             return functions.rastrigin(X)
 
-        init.oblesa(obj, self.bounds, n_pop=8, seed=4, rounds=3, opp_ess=True)
+        init.oblesa(obj, self.bounds, n_pop=8, seed=4, rounds=3)
         self.assertTrue(widths)
         self.assertLessEqual(max(widths), 8, f"widths seen: {sorted(set(widths))}")
 
@@ -945,11 +938,14 @@ class TestOblesaRounds(unittest.TestCase):
                 init.oblesa(self.obj, self.bounds, n_pop=8, seed=4, rounds=bad)
 
     def test_the_result_is_reproducible(self):
-        kw = {"n_pop": 8, "seed": 4, "rounds": 3, "opp_ess": True,
-              "force_weight": 2.0}
+        kw = {"n_pop": 8, "seed": 4, "rounds": 3, "force_weight": 2.0}
         np.testing.assert_array_equal(
             init.oblesa(self.obj, self.bounds, **kw),
             init.oblesa(self.obj, self.bounds, **kw))
+
+    def test_opp_ess_is_removed(self):
+        with self.assertRaises(TypeError):
+            init.oblesa(self.obj, self.bounds, n_pop=8, opp_ess=True)  # type: ignore[call-arg]
 
 
 class TestOblesaArgumentValidation(unittest.TestCase):

@@ -118,7 +118,7 @@ def objective(trial: optuna.Trial, n_seeds: int):
     # one layer down; reach them with `engine=functools.partial(...)`.
     oblesa_params = {
         "opp": trial.suggest_categorical("opp", ["standard", "quasi"]),
-        "opp_ess": trial.suggest_categorical("opp_ess", [False, True]),
+        "rounds": trial.suggest_int("rounds", 1, 3),
         # No `force` axis: ESS is the engine. What the tuner varies is how hard
         # the probes are pulled toward predicted-good regions, below.
         # ESS's `fitness_weight`: 0 is pure repulsion.

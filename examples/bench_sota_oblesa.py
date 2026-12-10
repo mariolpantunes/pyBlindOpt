@@ -60,7 +60,6 @@ ARM_BUDGETS: dict[str, int] = {
     "ob3_qobl_fw1.0": 3,
     "ob3_none_r2": 3,
     "ob3_mlhs_cobl": 3,
-    "ob4_legacy_oe1": 4,
     "ob4_qobl_r2_fw0.5": 4,
     "ob4_qobl_r2_fw1.0": 4,
     "ob4_qobl_r2_p0.5": 4,
@@ -223,21 +222,21 @@ def _build_pops(f, bounds: np.ndarray, n_pop: int, seed: int) -> tuple[dict[str,
         (
             "ob3_qobl_fw0.5",
             lambda: init.oblesa(
-                _counted, bounds, n_pop=n_pop, opp="quasi", opp_ess=False, rounds=1,
+                _counted, bounds, n_pop=n_pop, opp="quasi", rounds=1,
                 n_ess=n_pop, force_weight=0.5, diversity_weight=0.1, seed=seed,
             ),
         ),
         (
             "ob3_qobl_fw1.0",
             lambda: init.oblesa(
-                _counted, bounds, n_pop=n_pop, opp="quasi", opp_ess=False, rounds=1,
+                _counted, bounds, n_pop=n_pop, opp="quasi", rounds=1,
                 n_ess=n_pop, force_weight=1.0, diversity_weight=0.1, seed=seed,
             ),
         ),
         (
             "ob3_none_r2",
             lambda: init.oblesa(
-                _counted, bounds, n_pop=n_pop, opp="none", opp_ess=False, rounds=2,
+                _counted, bounds, n_pop=n_pop, opp="none", rounds=2,
                 n_ess=n_pop, force_weight=1.0, diversity_weight=0.1, seed=seed,
             ),
         ),
@@ -245,49 +244,42 @@ def _build_pops(f, bounds: np.ndarray, n_pop: int, seed: int) -> tuple[dict[str,
             "ob3_mlhs_cobl",
             lambda: init.oblesa(
                 _counted, bounds, population=utils.MaximinLHSSampler(_rng()), n_pop=n_pop,
-                opp="centroid", opp_ess=False, rounds=1, n_ess=n_pop,
+                opp="centroid", rounds=1, n_ess=n_pop,
                 force_weight=1.0, diversity_weight=0.1, seed=seed,
-            ),
-        ),
-        (
-            "ob4_legacy_oe1",
-            lambda: init.oblesa(
-                _counted, bounds, n_pop=n_pop, opp="quasi", opp_ess=True, rounds=1,
-                n_ess=n_pop, force_weight=0.25, diversity_weight=0.1, seed=seed,
             ),
         ),
         (
             "ob4_qobl_r2_fw0.5",
             lambda: init.oblesa(
-                _counted, bounds, n_pop=n_pop, opp="quasi", opp_ess=False, rounds=2,
+                _counted, bounds, n_pop=n_pop, opp="quasi", rounds=2,
                 n_ess=n_pop, force_weight=0.5, diversity_weight=0.1, seed=seed,
             ),
         ),
         (
             "ob4_qobl_r2_fw1.0",
             lambda: init.oblesa(
-                _counted, bounds, n_pop=n_pop, opp="quasi", opp_ess=False, rounds=2,
+                _counted, bounds, n_pop=n_pop, opp="quasi", rounds=2,
                 n_ess=n_pop, force_weight=1.0, diversity_weight=0.1, seed=seed,
             ),
         ),
         (
             "ob4_qobl_r2_p0.5",
             lambda: init.oblesa(
-                _counted, bounds, n_pop=n_pop, opp="quasi", opp_ess=False, rounds=2,
+                _counted, bounds, n_pop=n_pop, opp="quasi", rounds=2,
                 n_ess=n_pop, force_weight=1.0, p=0.5, diversity_weight=0.1, seed=seed,
             ),
         ),
         (
             "ob4_qobl_n2",
             lambda: init.oblesa(
-                _counted, bounds, n_pop=n_pop, opp="quasi", opp_ess=False, rounds=1,
+                _counted, bounds, n_pop=n_pop, opp="quasi", rounds=1,
                 n_ess=2 * n_pop, force_weight=1.0, diversity_weight=0.1, seed=seed,
             ),
         ),
         (
             "ob4_none_r3",
             lambda: init.oblesa(
-                _counted, bounds, n_pop=n_pop, opp="none", opp_ess=False, rounds=3,
+                _counted, bounds, n_pop=n_pop, opp="none", rounds=3,
                 n_ess=n_pop, force_weight=1.0, diversity_weight=0.1, seed=seed,
             ),
         ),
@@ -295,7 +287,7 @@ def _build_pops(f, bounds: np.ndarray, n_pop: int, seed: int) -> tuple[dict[str,
             "ob4_mlhs_r2",
             lambda: init.oblesa(
                 _counted, bounds, population=utils.MaximinLHSSampler(_rng()), n_pop=n_pop,
-                opp="quasi", opp_ess=False, rounds=2, n_ess=n_pop,
+                opp="quasi", rounds=2, n_ess=n_pop,
                 force_weight=1.0, diversity_weight=0.1, seed=seed,
             ),
         ),
@@ -303,14 +295,14 @@ def _build_pops(f, bounds: np.ndarray, n_pop: int, seed: int) -> tuple[dict[str,
             "ob4_sobol_r2",
             lambda: init.oblesa(
                 _counted, bounds, population=utils.SobolSampler(_rng(), scramble="lms"), n_pop=n_pop,
-                opp="centroid", opp_ess=False, rounds=2, n_ess=n_pop,
+                opp="centroid", rounds=2, n_ess=n_pop,
                 force_weight=1.0, diversity_weight=0.1, seed=seed,
             ),
         ),
         (
             "ob4_qobl_r2_thin",
             lambda: init.oblesa(
-                _counted, bounds, n_pop=n_pop, opp="quasi", opp_ess=False, rounds=2,
+                _counted, bounds, n_pop=n_pop, opp="quasi", rounds=2,
                 n_ess=n_pop, force_weight=1.0, anchors=n_pop, elite_ratio=0.5,
                 diversity_weight=0.1, seed=seed,
             ),
@@ -318,7 +310,7 @@ def _build_pops(f, bounds: np.ndarray, n_pop: int, seed: int) -> tuple[dict[str,
         (
             "ob4_rand_null",
             lambda: init.oblesa(
-                _counted, bounds, n_pop=n_pop, opp="quasi", opp_ess=False, rounds=2,
+                _counted, bounds, n_pop=n_pop, opp="quasi", rounds=2,
                 n_ess=n_pop, engine=init.uniform_engine, diversity_weight=0.1, seed=seed,
             ),
         ),
@@ -403,7 +395,16 @@ def _format_block(title: str, cells: list[dict[str, dict]], arms: list[str], ref
         vals = np.array([m[a]["final_best"] for a in arms])
         order = np.argsort(vals)
         ranks = np.empty(len(arms))
-        ranks[order] = np.arange(1, len(arms) + 1)
+        idx_i = 0
+        while idx_i < len(arms):
+            idx_j = idx_i
+            tol_r = 1e-9 * max(1.0, abs(vals[order[idx_i]]))
+            while idx_j + 1 < len(arms) and abs(vals[order[idx_j + 1]] - vals[order[idx_i]]) <= tol_r:
+                idx_j += 1
+            mid_r = 0.5 * (idx_i + idx_j) + 1.0
+            for idx_k in range(idx_i, idx_j + 1):
+                ranks[order[idx_k]] = mid_r
+            idx_i = idx_j + 1
         b0 = m[ref]["final_best"]
         for i, a in enumerate(arms):
             rank_sum[a] += ranks[i]
@@ -476,8 +477,6 @@ def _write_summary(rows: list[dict], out_path: str) -> None:
 
     lines.append("")
     lines.extend(_head_to_head(cells, [
-        ("ob4_qobl_r2_fw1.0", "ob4_legacy_oe1"),
-        ("ob4_qobl_r2_fw0.5", "ob4_legacy_oe1"),
         ("ob4_qobl_r2_thin", "ob4_qobl_r2_fw1.0"),
         ("ob4_qobl_r2_fw1.0", "qobl4x"),
         ("ob4_qobl_r2_fw1.0", "sobol_qobl4x"),

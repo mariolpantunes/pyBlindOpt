@@ -21,8 +21,7 @@ evaluating in fixed batches of `n_pop` rows is **part of the specification, not 
 - **Initializers:** `opposition_based`, `quasi_opposition_based`, `quasi_reflected_opposition_based`,
   `generalized_opposition_based`, `centroid_opposition_based`, and `oblesa` slice every
   objective evaluation into exact `n_pop`-row chunks (including when `n_rounds > 1`). `oblesa`
-  rejects any `(n_ess, opp_ess)` combination whose probe block is not a multiple of `n_pop` up
-  front (`ValueError`).
+  rejects any `n_ess` that is not a multiple of `n_pop` up front (`ValueError`).
 - **Documented Exceptions (explicitly declared, not regressions):**
   - `cuckoo_search` (`cs`): its abandonment step evaluates only the abandoned subset
     (`pa * n_pop` rows); padding to `n_pop` would waste ~60% of evaluations.
@@ -67,7 +66,6 @@ oblesa(
     n_pop: int = 30,
     selection: str = "best",
     opp: str = "quasi",
-    opp_ess: bool = False,
     force_weight: float = 1.0,
     seed: int | np.random.Generator | None = None,
     n_jobs: int = 1,
@@ -91,20 +89,19 @@ oblesa(
    and evaluate each `n_pop`-sized block separately.
 3. Repeat `rounds` times (when `n_ess > 0`):
    - Call `engine(A, bounds, n=n_ess, seed=rng, **forwarded)` on the accumulated anchor pool $A$.
-   - Optionally oppose the probe block (`opp_ess=True` and `opp != 'none'`).
    - Evaluate the probe block in exact `n_pop`-sized batches and append to $A$.
 4. Select `n_pop` rows via `utils.select_indices(..., selection=selection, diversity_weight=diversity_weight)`.
-5. Total evaluations are deterministic up front via `oblesa_pool_size(n_pop, n_ess=..., rounds=..., opp=..., opp_ess=...)`.
+5. Total evaluations are deterministic up front via `oblesa_pool_size(n_pop, n_ess=..., rounds=..., opp=...)`.
 
 ### Validation & ESS >= 0.8.4 Mapping
 - `opp in {'none', 'standard', 'quasi', 'quasi_reflected', 'centroid', 'generalized'}`,
   `rounds >= 1`, `0 <= diversity_weight <= 1`, `force_weight >= 0`, `k_cand >= 1`,
   `n_pop >= 1`, `n_ess >= 0`.
-- `(n_ess * (2 if opp_ess and opp != 'none' else 1)) % n_pop == 0`.
-- On `EmptySpaceSearch >= 0.8.4` (composed static anchor fields + always-on fitness terrain),
-  `opp_ess=True` (doubling ESS probes via opposition) is kept as a legacy/ablation option;
-  clean non-doubled budgets (`opp_ess=False` with `rounds >= 2` or `n_ess = 2 * n_pop`) are the
-  preferred 4N/3N configurations.
+- `n_ess % n_pop == 0`.
+- `opp_ess` was removed on `EmptySpaceSearch >= 0.8.4` (composed static anchor fields +
+  always-on fitness terrain) because reflecting ESS probes back via quasi-opposition is a
+  center-contraction artifact rather than empty-space search; use `rounds >= 2` or
+  `n_ess = 2 * n_pop` for 4N+ budgets.
 - Default engine (`_ess_engine`) strips fixed (`bounds[:, 0] == bounds[:, 1]`) dimensions before
   calling `ess.esa` and forwards:
   - `scores` -> `fitness` (lower = better; non-finite entries replaced by worst finite score,
