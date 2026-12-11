@@ -882,6 +882,11 @@ class TestOblesaRounds(unittest.TestCase):
         self.obj = lambda X: functions.rastrigin(np.atleast_2d(X))
 
     def test_the_default_is_a_single_round(self):
+        import inspect
+        self.assertEqual(
+            inspect.signature(init.oblesa).parameters["local_fraction"].default,
+            0.25,
+        )
         a = init.oblesa(self.obj, self.bounds, n_pop=8, seed=4)
         b = init.oblesa(self.obj, self.bounds, n_pop=8, seed=4, rounds=1)
         np.testing.assert_array_equal(a, b)

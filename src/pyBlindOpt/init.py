@@ -580,7 +580,7 @@ def oblesa(
     engine: collections.abc.Callable | None = None,
     diversity_weight: float = 0.25,
     scope: str = "dual",
-    local_fraction: float = 1.0,
+    local_fraction: float = 0.25,
     envelope_pad: float = 0.0,
 ) -> np.ndarray:
     """
@@ -600,8 +600,11 @@ def oblesa(
             A      <- A u P_ess                          (now measured)
         return select(A)                       `selection`
 
-    so the candidate pool is `2 * n_pop + rounds * n_ess` at most: 2N for
-    plain OBL (`n_ess=0`), the paper's 3N by default (`rounds=1`).
+    so the candidate pool is `2 * n_pop + 2 * rounds * n_ess` under
+    `scope='dual'` (`4N` by default for `rounds=1`: `2N` base+opposition, `1N`
+    local elite-box ESS, and `1N` global ESS), `2 * n_pop + rounds * n_ess`
+    under `scope='global'` or `scope='local'` (`3N` for `rounds=1`), or `2N`
+    for plain OBL (`n_ess=0`).
 
     **How much of the empty-space block survives is a selection question,
     not a reserved-slot one.** The empty-space candidates are probes: one that
@@ -727,7 +730,8 @@ def oblesa(
             full-bounds ESS for exploration), `'local'` (elite-box only), or
             `'global'` (full bounds only).
         local_fraction (float): Fraction of `n_pop` top-ranked anchors used to
-            construct the local elite bounding box, in `(0, 1]`.
+            construct the local elite bounding box, in `(0, 1]`. Defaults to
+            `0.25`.
         envelope_pad (float): Fractional padding added to each side of the
             local elite bounding box span, `>= 0.0`.
     Returns:
