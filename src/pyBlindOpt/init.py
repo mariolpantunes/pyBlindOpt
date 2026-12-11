@@ -482,12 +482,45 @@ def uniform_engine(
 uniform_engine.accepts = frozenset()  # type: ignore[reportFunctionMemberAccess]
 
 
+_ESS_SCOPES = ("dual", "local", "global")
+
+
+def _local_box(
+    population: np.ndarray,
+    scores: np.ndarray,
+    bounds: np.ndarray,
+    n_elites: int,
+    pad: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build a padded bounding box around the top-`n_elites` members and return `(box, inside_idx)`."""
+    if population.shape[0] < 2:
+        return bounds, np.arange(population.shape[0])
+    k = max(2, min(population.shape[0], n_elites))
+    el_idx = np.argsort(scores, kind="stable")[:k]
+    elites = population[el_idx]
+    lo = np.min(elites, axis=0)
+    hi = np.max(elites, axis=0)
+    width = bounds[:, 1] - bounds[:, 0]
+    free = width > 0.0
+    span = np.maximum(hi - lo, 1e-6 * width)
+    b_lo = np.where(free, np.maximum(bounds[:, 0], lo - pad * span), bounds[:, 0])
+    b_hi = np.where(free, np.minimum(bounds[:, 1], hi + pad * span), bounds[:, 1])
+    narrow = free & ((b_hi - b_lo) <= 1e-12 * width)
+    b_lo = np.where(narrow, bounds[:, 0], b_lo)
+    b_hi = np.where(narrow, bounds[:, 1], b_hi)
+    box = np.column_stack((b_lo, b_hi))
+    inside = np.all((population >= box[:, 0]) & (population <= box[:, 1]), axis=1)
+    idx = np.flatnonzero(inside) if int(np.sum(inside)) >= 2 else el_idx
+    return box, idx
+
+
 def oblesa_pool_size(
     n_pop: int,
     *,
     n_ess: int | None = None,
     rounds: int = 1,
     opp: str = "quasi",
+    scope: str = "dual",
 ) -> int:
     """
     How many points `oblesa` will evaluate, from the knobs alone.
@@ -500,22 +533,28 @@ def oblesa_pool_size(
 
     Args:
         n_pop (int): Population size, and the size of every objective call.
-        n_ess (int | None): Empty-space block per round. Defaults to `n_pop`;
+        n_ess (int | None): Empty-space block per ESS stage. Defaults to `n_pop`;
             zero disables the stage.
-        rounds (int): How many times the empty-space stage runs. The defaults
-            here mirror `oblesa`'s, so calling both bare describes one run.
+        rounds (int): How many times the empty-space stage runs. Under
+            `scope='dual'`, each round runs one local stage followed by one
+            global stage (`2 * n_ess` evaluations per round).
         opp (str): 'none', 'standard', 'quasi', 'quasi_reflected', 'centroid',
             or 'generalized'.
+        scope (str): Empty-space scope mode: `'dual'` (local elite-box then
+            global-bounds per round), `'local'`, or `'global'`.
 
     Returns:
         int: Total points evaluated, which is also the pool `selection` picks
         `n_pop` rows from.
     """
+    if scope not in _ESS_SCOPES:
+        raise ValueError(f"scope must be one of {_ESS_SCOPES}, got {scope!r}")
     block = n_pop if opp == "none" else 2 * n_pop
     n_ess = n_pop if n_ess is None else int(n_ess)
     if n_ess <= 0:
         return block
-    return block + rounds * n_ess
+    steps_per_round = 2 if scope == "dual" else 1
+    return block + rounds * steps_per_round * n_ess
 
 
 def oblesa(
@@ -540,6 +579,9 @@ def oblesa(
     elite_ratio: float = 0.5,
     engine: collections.abc.Callable | None = None,
     diversity_weight: float = 0.25,
+    scope: str = "dual",
+    local_fraction: float = 1.0,
+    envelope_pad: float = 0.0,
 ) -> np.ndarray:
     """
     OBLESA (Opposition-Based Learning with Empty Space Search) Initialization.
@@ -680,6 +722,14 @@ def oblesa(
             optimum, not a corner: 26.7 at 0.0, 29.4 at 0.25, 24.0 at 0.5. It
             exists only under `selection='best'` -- the other rules already
             spend their own randomness on spread.
+        scope (str): Empty-space scope per round: `'dual'` (local elite-box ESS
+            first to place evaluated anchors inside the elite basin, then global
+            full-bounds ESS for exploration), `'local'` (elite-box only), or
+            `'global'` (full bounds only).
+        local_fraction (float): Fraction of `n_pop` top-ranked anchors used to
+            construct the local elite bounding box, in `(0, 1]`.
+        envelope_pad (float): Fractional padding added to each side of the
+            local elite bounding box span, `>= 0.0`.
     Returns:
         np.ndarray: Optimized population of shape (n_pop, D), ordered by
         ascending score.
@@ -714,7 +764,16 @@ def oblesa(
         raise ValueError(f"anchors must be >= 2, got {anchors}")
     if not 0.0 <= elite_ratio < 1.0:
         raise ValueError(f"elite_ratio must be in [0, 1), got {elite_ratio}")
+    if scope not in _ESS_SCOPES:
+        raise ValueError(f"scope must be one of {_ESS_SCOPES}, got {scope!r}")
+    if not 0.0 < local_fraction <= 1.0:
+        raise ValueError(
+            f"local_fraction must be in (0, 1], got {local_fraction}"
+        )
+    if envelope_pad < 0.0:
+        raise ValueError(f"envelope_pad must be >= 0, got {envelope_pad}")
     probe = _ess_engine if engine is None else engine
+    bounds_arr = np.asarray(bounds, dtype=float)
 
     ran_pop, n_pop = _parse_population_arg(population, n_pop, bounds, rng)
     if n_pop < 1:
@@ -769,27 +828,39 @@ def oblesa(
         if name in accepts:
             eng_kw[name] = value
 
-    # The pool *is* the anchor set: every round probes against everything
-    # placed so far and hands back points that join it. At `rounds=1` this
-    # loop runs once and the result is the single-pass pipeline unchanged.
+    # The pool *is* the anchor set: every stage probes against everything
+    # placed so far (or within the elite bounding box for `local`) and hands
+    # back points that are immediately evaluated and appended.
     population = combined_samples
     scores = obl_scores
+    stages = ("local", "global") if scope == "dual" else (scope,)
+    n_elites = max(2, round(local_fraction * n_pop))
     for _ in range(rounds if n_ess > 0 else 0):
-        if "scores" in accepts:
-            # Measured, never inferred. The whole reason a round is worth more
-            # than the same budget spent in one larger block is that the
-            # previous round's probes enter the next field fit at the same
-            # standing as the sampler's own points.
-            eng_kw["scores"] = scores
-        emp_pop = probe(population, bounds, n=n_ess, seed=rng, **eng_kw)
+        for stage in stages:
+            if stage == "local":
+                step_box, step_idx = _local_box(
+                    population, scores, bounds_arr, n_elites, envelope_pad
+                )
+                step_pop = population[step_idx]
+                step_scores = scores[step_idx]
+            else:
+                step_box = bounds_arr
+                step_pop = population
+                step_scores = scores
 
-        emp_scores = np.concatenate([
-            utils.compute_objective(emp_pop[i:i + n_pop], objective, n_jobs)
-            for i in range(0, emp_pop.shape[0], n_pop)]) if emp_pop.shape[0] \
-            else np.empty(0)
+            if "scores" in accepts:
+                # Measured, never inferred. Earlier-stage probes enter the next
+                # field fit carrying their real evaluated scores.
+                eng_kw["scores"] = step_scores
+            emp_pop = probe(step_pop, step_box, n=n_ess, seed=rng, **eng_kw)
 
-        population = np.vstack((population, emp_pop))
-        scores = np.concatenate((scores, emp_scores))
+            emp_scores = np.concatenate([
+                utils.compute_objective(emp_pop[i:i + n_pop], objective, n_jobs)
+                for i in range(0, emp_pop.shape[0], n_pop)]) if emp_pop.shape[0] \
+                else np.empty(0)
+
+            population = np.vstack((population, emp_pop))
+            scores = np.concatenate((scores, emp_scores))
 
     idx = utils.select_indices(
         population=population,

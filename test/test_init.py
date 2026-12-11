@@ -166,7 +166,7 @@ class TestInit(unittest.TestCase):
             {"k_cand", "lam", "scores"})
         pop = init.oblesa(
             functions.sphere, bounds, n_pop=5, seed=1, engine=engine,
-            k_cand=77, force_weight=3.5, rounds=1,
+            k_cand=77, force_weight=3.5, rounds=1, scope="global",
         )
 
         self.assertEqual(pop.shape, (5, 2))
@@ -348,7 +348,7 @@ class TestInit(unittest.TestCase):
             return np.zeros((n, bounds.shape[0]))
 
         init.oblesa(functions.sphere, bounds, n_pop=5, seed=1, engine=engine,
-                    k_cand=77, force_weight=3.5, rounds=1)
+                    k_cand=77, force_weight=3.5, rounds=1, scope="global")
 
         self.assertEqual(seen, [{}])
 
@@ -698,20 +698,23 @@ class TestOblesaSelectionPlumbing(unittest.TestCase):
         default, and N with no opposition at all.
         """
         cases = {
-            (): 30,                                   # default: 2N + 1 round
-            (("rounds", 1),): 30,                     # the default, spelled
-            (("rounds", 3),): 50,                     # three rounds: 2N + 3N
+            (): 40,                                   # default: 2N + 1 dual round (local + global)
+            (("rounds", 1),): 40,                     # the default, spelled
+            (("rounds", 2),): 60,                     # two dual rounds: 2N + 4N
+            (("scope", "global"), ("rounds", 1)): 30, # single global round: 2N + 1N
+            (("scope", "global"), ("rounds", 3)): 50, # three global rounds: 2N + 3N
+            (("scope", "local"), ("rounds", 1)): 30,  # single local round: 2N + 1N
             (("n_ess", 0),): 20,                      # OBL: 2N, rounds are free
-            (("rounds", 1), ("n_ess", 20)): 40,       # oversized probe block
+            (("rounds", 1), ("n_ess", 20), ("scope", "global")): 40,
             (("opp", "none"), ("n_ess", 0)): 10,      # bare sample
-            (("opp", "none"), ("rounds", 1)): 20,     # sample + probes
+            (("opp", "none"), ("rounds", 1), ("scope", "global")): 20,
         }
         for kw, expected in cases.items():
             d = dict(kw)
             self.assertEqual(
                 init.oblesa_pool_size(
                     10, **{k: v for k, v in d.items()
-                           if k in ("n_ess", "rounds", "opp")}),
+                           if k in ("n_ess", "rounds", "opp", "scope")}),
                 expected, f"knobs={d}")
             # The prediction is only worth having if it matches a real run.
             # Every point in the pool is evaluated exactly once, so the
@@ -753,7 +756,7 @@ class TestOblesaSelectionPlumbing(unittest.TestCase):
 
         pop = init.oblesa(
             functions.sphere, self.bounds, n_pop=10, seed=1, engine=engine,
-            rounds=1)
+            rounds=1, scope="global")
 
         self.assertEqual(calls, [((20, 4), 10)])
         # The marker points all score identically, so whichever ten the
@@ -886,9 +889,13 @@ class TestOblesaRounds(unittest.TestCase):
     def test_each_round_adds_its_own_block_to_the_pool(self):
         for rounds in (1, 2, 4):
             self.assertEqual(
-                init.oblesa_pool_size(8, rounds=rounds),
+                init.oblesa_pool_size(8, rounds=rounds, scope="global"),
                 2 * 8 + rounds * 8,
-                f"rounds={rounds}")
+                f"global rounds={rounds}")
+            self.assertEqual(
+                init.oblesa_pool_size(8, rounds=rounds, scope="dual"),
+                2 * 8 + 2 * rounds * 8,
+                f"dual rounds={rounds}")
 
     def test_rounds_do_nothing_without_an_empty_space_stage(self):
         """`n_ess=0` removes the stage, so repeating it must stay free."""
@@ -911,13 +918,59 @@ class TestOblesaRounds(unittest.TestCase):
 
         spy.accepts = frozenset({"scores"})  # type: ignore[reportFunctionMemberAccess]
         init.oblesa(self.obj, self.bounds, n_pop=8, seed=4, rounds=3,
-                    engine=spy)
+                    scope="global", engine=spy)
         self.assertEqual([n for n, _ in seen], [16, 24, 32])
         for n, sc in seen:
             self.assertIsNotNone(sc)
             self.assertEqual(len(sc), n, "scores did not track the anchors")
             self.assertTrue(np.all(np.isfinite(sc)),
                             "an anchor entered a later round unmeasured")
+
+    def test_dual_scope_runs_local_then_global_and_supports_rounds(self):
+        """Each dual round runs local (elite BB) then global (full bounds)."""
+        calls = []
+
+        def spy(samples, bounds, n, seed, **kw):
+            calls.append((samples.shape[0], bounds.copy(), kw.get("scores")))
+            rng = np.random.default_rng(0)
+            return rng.uniform(bounds[:, 0], bounds[:, 1], (n, bounds.shape[0]))
+
+        spy.accepts = frozenset({"scores"})  # type: ignore[reportFunctionMemberAccess]
+        widths = []
+
+        def obj(X):
+            X = np.atleast_2d(X)
+            widths.append(X.shape[0])
+            return functions.rastrigin(X)
+
+        init.oblesa(obj, self.bounds, n_pop=8, seed=4, rounds=2,
+                    local_fraction=0.5, envelope_pad=0.0, engine=spy)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(sorted(set(widths)), [8])
+        # Stages 0, 2 are local (box strictly within global bounds, >= 4 anchors);
+        # stages 1, 3 are global (exact bounds, full 24 and 40 measured anchors).
+        for i in (0, 2):
+            n_anc, box, sc = calls[i]
+            self.assertGreaterEqual(n_anc, 4)
+            self.assertEqual(len(sc), n_anc)
+            self.assertTrue(np.all(box[:, 0] >= self.bounds[:, 0] - 1e-12))
+            self.assertTrue(np.all(box[:, 1] <= self.bounds[:, 1] + 1e-12))
+            self.assertTrue(np.any(box[:, 1] - box[:, 0] < self.bounds[:, 1] - self.bounds[:, 0]))
+        self.assertEqual(calls[1][0], 24)
+        self.assertEqual(calls[3][0], 40)
+        np.testing.assert_array_equal(calls[1][1], self.bounds)
+        np.testing.assert_array_equal(calls[3][1], self.bounds)
+
+    def test_dual_scope_selection_and_local_knobs(self):
+        for sel in ("best", "prob", "maximin"):
+            with self.subTest(selection=sel):
+                pop = init.oblesa(
+                    self.obj, self.bounds, n_pop=8, seed=4,
+                    scope="dual", local_fraction=0.5, envelope_pad=0.1,
+                    selection=sel, diversity_weight=0.25,
+                )
+                self.assertEqual(pop.shape, (8, 6))
+                self.assertTrue(utils.assert_bounds(pop, self.bounds))
 
     def test_every_evaluation_is_one_group_of_n_pop_at_most(self):
         """Rounds must not widen a batch. `n_pop` is the objective's contract."""
@@ -973,11 +1026,17 @@ class TestOblesaArgumentValidation(unittest.TestCase):
             ("negative force_weight", {"force_weight": -3.0}),
             ("negative n_ess", {"n_ess": -5}),
             ("k_cand below 1", {"k_cand": 0}),
+            ("invalid scope", {"scope": "bogus"}),
+            ("local_fraction=0", {"local_fraction": 0.0}),
+            ("local_fraction>1", {"local_fraction": 1.5}),
+            ("negative envelope_pad", {"envelope_pad": -0.1}),
         )
         for label, kw in cases:
             with self.subTest(case=label), self.assertRaises(ValueError):
                 init.oblesa(self.obj, self.bounds, n_pop=10, seed=0,
                             n_jobs=1, **kw)
+        with self.assertRaises(ValueError):
+            init.oblesa_pool_size(10, scope="bogus")
 
     def test_accepts_the_endpoints_of_the_valid_ranges(self):
         """The guards bound the range without excluding its edges."""

@@ -963,7 +963,9 @@ def initial_population(arm, objective, bounds, n_pop, rng, stats=None, info=None
                 n_pop,
                 n_ess=kw.get("n_ess"),
                 rounds=kw.get("rounds", 1),
-                opp=kw.get("opp", "quasi"))
+                opp=kw.get("opp", "quasi"),
+                scope=kw.get("scope", "global"))
+        kw.setdefault("scope", "global")
         return init.oblesa(objective, bounds, n_pop=n_pop, seed=rng, **kw)
     raise ValueError(f"unknown arm {arm!r}")
 
@@ -1362,7 +1364,8 @@ def init_cost(arm, n_pop):
             n_pop,
             n_ess=max(1, round(mult * n_pop)),
             rounds=kw.get("rounds", 1),
-            opp=kw.get("opp", "quasi"))
+            opp=kw.get("opp", "quasi"),
+            scope=kw.get("scope", "global"))
     raise ValueError(f"unknown arm {arm!r}")
 
 

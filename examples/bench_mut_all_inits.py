@@ -120,8 +120,8 @@ def _build_pops(f, bounds: np.ndarray, n_pop: int, seed: int) -> tuple[dict[str,
         ("qrobl", lambda: init.quasi_reflected_opposition_based(_counted, bounds, n_pop=n_pop, seed=seed)),
         ("gobl", lambda: init.generalized_opposition_based(_counted, bounds, n_pop=n_pop, seed=seed)),
         ("cobl", lambda: init.centroid_opposition_based(_counted, bounds, n_pop=n_pop, seed=seed)),
-        ("ob_r1_best25", lambda: init.oblesa(_counted, bounds, n_pop=n_pop, opp="quasi", rounds=1, n_ess=n_pop, force_weight=1.0, selection="best", diversity_weight=0.25, seed=seed)),
-        ("ob_r2_maximin25", lambda: init.oblesa(_counted, bounds, n_pop=n_pop, opp="quasi", rounds=2, n_ess=n_pop, force_weight=1.0, selection="maximin", diversity_weight=0.25, seed=seed)),
+        ("ob_r1_best25", lambda: init.oblesa(_counted, bounds, n_pop=n_pop, opp="quasi", rounds=1, n_ess=n_pop, scope="global", force_weight=1.0, selection="best", diversity_weight=0.25, seed=seed)),
+        ("ob_r2_maximin25", lambda: init.oblesa(_counted, bounds, n_pop=n_pop, opp="quasi", rounds=2, n_ess=n_pop, scope="global", force_weight=1.0, selection="maximin", diversity_weight=0.25, seed=seed)),
     ]
     pops: dict[str, np.ndarray] = {}
     init_evals: dict[str, int] = {}

@@ -103,6 +103,7 @@ def _build_pops(f, bounds: np.ndarray, n_pop: int, seed: int) -> tuple[dict[str,
         return np.random.default_rng(seed)
 
     def _ob(**kw):
+        kw.setdefault("scope", "global")
         return init.oblesa(_counted, bounds, n_pop=n_pop, seed=seed, **kw)
 
     specs: list[tuple[str, object]] = [
