@@ -8,7 +8,7 @@
 
 **pyBlindOpt** is a library that implements several derivative-free optimization algorithms (including genetic and evolutionary methods).
 
-Currently, it implements thirteen different algorithms:
+Currently, it implements fourteen different algorithms:
 
 1.  **Random Search (RS)**: A baseline optimization method that iteratively generates candidate solutions from the search space according to a specified probability distribution (usually uniform) and records the best solution found. It serves as a benchmark for comparing the performance of more complex algorithms.
 2.  **Hill Climbing (HC)**: A mathematical optimization technique belonging to the family of local search algorithms. It is an iterative method that starts with an arbitrary solution and attempts to find a better one by making incremental changes to the current solution.
@@ -150,7 +150,7 @@ dependencies = ["pyBlindOpt @ git+https://github.com/mariolpantunes/pyBlindOpt@m
 Alternatively, you can install a specific version from PyPI:
 
 ```bash
-pyBlindOpt>=0.2.0
+pyBlindOpt>=0.7.0
 ```
 
 ## Examples
@@ -275,18 +275,21 @@ Construct with `debug=True` and `optimize()` returns
 
 ### OBLESA — opposition plus empty-space search
 
-`init.oblesa` builds a candidate pool from three blocks and selects the
-population out of it:
+`init.oblesa` builds a candidate pool from opposition and empty-space stages
+and selects the population out of it. By default (`scope="dual"`), each round
+places probes inside the elite bounding box first and then across the full
+bounds (`4N` candidates for `rounds=1`; pass `scope="global"` for `3N`):
 
 ```
-P_0    <- sample                       n_pop points
-P_obl  <- oppose(P_0)        `opp`     n_pop points
-P_ess  <- probe empty space  `force`   n_ess points   (default n_pop)
-return select(P_0 u P_obl u P_ess)     `selection`
+P_0      <- sample                         n_pop points
+P_obl    <- oppose(P_0)          `opp`     n_pop points
+P_local  <- probe elite box      `scope`   n_ess points   (local_fraction=0.25)
+P_global <- probe full bounds    `scope`   n_ess points
+return select(P_0 u P_obl u P_local u P_global)  `selection`
 ```
 
-Opposition covers the reflection of what was sampled; the empty-space stage
-probes what neither block reached. Nothing is reserved — the probes compete on
+Opposition covers the reflection of what was sampled; the empty-space stages
+probe what neither block reached. Nothing is reserved — the probes compete on
 merit with everything else, so a discarded probe means the search found an
 unpromising region cheaply, which is the mechanism working rather than failing.
 
@@ -298,22 +301,31 @@ bounds = np.array([[-5.0, 5.0]] * 30)
 objective = pyBlindOpt.functions.rastrigin
 rng = np.random.default_rng(42)
 
-info = {}
+pool_size = pyBlindOpt.init.oblesa_pool_size(n_pop=30, scope="dual", rounds=1)
 population = pyBlindOpt.init.oblesa(
     objective, bounds,
     n_pop=30,
     opp="quasi",             # stochastic opposition, between centre and reflection
+    scope="dual",            # local elite-box ESS -> global full-bounds ESS
+    local_fraction=0.25,     # top 25% of n_pop anchors form the elite box
+    envelope_pad=0.0,        # padding fraction around the elite box
     force_weight=1.0,        # weight of the fitness terrain (ESS `fitness_weight`); 0 = novelty only
     p=1.0,                   # exponent of the toroidal L^p metric, at most 1
     selection="best",        # greedy over fitness blended with crowding
     diversity_weight=0.25,
     seed=rng,
-    info=info,               # filled in place: {'pool_size': 90}
 )
 
 best, score = pyBlindOpt.differential_evolution(
     objective, bounds, population=population, n_pop=30, n_iter=200, seed=rng)
 ```
+
+Additional pure-NumPy samplers (`SobolSampler`, `MaximinLHSSampler`,
+`CVTSampler`), opposition initializers (`quasi_reflected_opposition_based`,
+`generalized_opposition_based`, `centroid_opposition_based`, `round_init`), and
+structured callbacks (`EmptySpaceMutation`, `CallbackResult`,
+`PeriodicTrigger`, `ProbabilisticTrigger`, `StagnationTrigger`) are available in
+`pyBlindOpt.utils`, `pyBlindOpt.init`, and `pyBlindOpt.callback`.
 
 The probe block is placed and relaxed by [EmptySpaceSearch][ess], which is a
 hard dependency — it is the empty-space stage, not an option beside others.

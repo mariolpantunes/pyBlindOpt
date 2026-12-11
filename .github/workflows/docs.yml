@@ -51,10 +51,10 @@ jobs:
           # the mathematical formulation of each algorithm -- would never
           # render. The optimizers are therefore named explicitly, and the
           # four already covered are not, since naming those warns about
-          # duplicate specs. 20 pages, zero warnings.
+          # duplicate specs. 21 pages, zero warnings.
           pdoc --math -d google -o docs_build \
             pyBlindOpt \
-            pyBlindOpt.abc_opt pyBlindOpt.cs pyBlindOpt.de pyBlindOpt.egwo \
+            pyBlindOpt.abc_opt pyBlindOpt.aca pyBlindOpt.cs pyBlindOpt.de pyBlindOpt.egwo \
             pyBlindOpt.fa pyBlindOpt.ga pyBlindOpt.gwo \
             pyBlindOpt.hba pyBlindOpt.hc pyBlindOpt.hho pyBlindOpt.optimizer \
             pyBlindOpt.pso pyBlindOpt.rs pyBlindOpt.sa \

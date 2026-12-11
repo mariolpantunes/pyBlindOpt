@@ -15,9 +15,9 @@ abstract: >-
   A pure-Python library of derivative-free optimization algorithms — random
   search, hill climbing, simulated annealing, genetic algorithms, differential
   evolution with adaptive and ensemble variants, particle swarm, grey wolf,
-  artificial bee colony, firefly, Harris hawks, cuckoo search and honey badger
-  — together with OBLESA, an initializer that combines opposition-based
-  learning with empty-space search.
+  artificial bee colony, firefly, Harris hawks, cuckoo search, honey badger,
+  and Andean condor — together with OBLESA, an initializer that combines
+  opposition-based learning with empty-space search.
 keywords:
   - optimization
   - derivative-free
@@ -26,5 +26,5 @@ keywords:
   - differential-evolution
   - opposition-based-learning
 license: MIT
-version: 0.6.0
-date-released: '2026-12-03'
+version: 0.7.0
+date-released: '2026-12-11'

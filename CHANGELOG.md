@@ -1,28 +1,90 @@
 # Changelog
 
-Notable changes per release. Versions follow [semantic versioning][semver],
-with the pre-1.0 caveat that the minor number carries breaking changes.
+All notable changes to this project will be documented in this file.
 
+The format is based on [Keep a Changelog][keepachangelog], and this project
+adheres to [Semantic Versioning][semver], with the pre-1.0 caveat that the minor
+number carries breaking changes.
+
+[keepachangelog]: https://keepachangelog.com/en/1.1.0/
 [semver]: https://semver.org/spec/v2.0.0.html
 
-## 0.6.0 — 2026-12-03
+## [Unreleased]
 
-OBLESA moves to EmptySpaceSearch 0.8.
+## [0.7.0] - 2026-12-11
 
-### Breaking
-
-- **Requires `EmptySpaceSearch>=0.8.2`.** Earlier pyBlindOpt releases declare
-  no upper bound and raise `TypeError` in `oblesa` with ESS 0.8.
-- **`oblesa` drops `k_att`, `att_power`, `att_search_mode` and `att_radius`.**
-  ESS builds the fitness terrain itself and chooses its neighbourhood.
-- **`force_weight` is ESS's `fitness_weight`**, default 1.0 (was 0.5, a force
-  scale refused at 2.5). Results of the two scales are not comparable.
-- **Defaults `search_mode='auto'` and `radius=None`.**
+Dual-scope OBLESA, pure-NumPy SOTA samplers and OBL initializers, structured
+Callback API, typed DE configuration, and Andean Condor Algorithm.
 
 ### Added
 
-- `oblesa(p=...)`: the toroidal L^p metric of ESS.
+- Andean Condor Algorithm (`AndeanCondorAlgorithm`, `andean_condor_algorithm`).
+- Dual-scope ESS (`scope="dual" | "local" | "global"`, `local_fraction=0.25`,
+  `envelope_pad=0.0`) in `init.oblesa` and `init.oblesa_pool_size`, running a
+  local elite-box ESS stage followed by a global full-bounds ESS stage per
+  round.
+- Pure-NumPy SOTA samplers in `pyBlindOpt.utils`: `SobolSampler` (LMS scrambling
+  and $O(dn)$ arbitrary-dimension generator), `MaximinLHSSampler`, `CVTSampler`,
+  and shared stratified anchor selection (`utils.select_anchors`).
+- Additional OBL initializers in `pyBlindOpt.init`:
+  `quasi_reflected_opposition_based`, `generalized_opposition_based`,
+  `centroid_opposition_based`, `round_init`, `uniform_engine`, and `opp` modes
+  `'quasi_reflected'`, `'generalized'`, `'centroid'` in `oblesa`.
+- Structured Callback API in `pyBlindOpt.callback`: `CallbackResult`,
+  `PeriodicTrigger`, `ProbabilisticTrigger`, `StagnationTrigger`, `Callback`
+  alias, and `EmptySpaceMutation` (with `scope='envelope' | 'global' | 'adaptive'`,
+  `accept='better' | 'always'`, `full_batch`, `anchors`, `elite_ratio`).
+- Typed Differential Evolution configuration (`Mutation`, `Crossover`,
+  `Adaptation`, `Variant` in `pyBlindOpt.de`) with unambiguous variant spelling
+  support.
+- Stratified anchor subsampling (`anchors`, `elite_ratio`) on `init.oblesa`.
+
+### Changed
+
+- **Breaking:** Requires `EmptySpaceSearch>=0.8.4`.
+- **Breaking:** `init.oblesa` defaults to `scope="dual"` (`local_fraction=0.25`,
+  `envelope_pad=0.0`), evaluating `4 * n_pop` candidates per single round
+  (`oblesa_pool_size` updated to match); pass `scope="global"` for the previous
+  3N single-stage behavior.
+- Consolidated packaging metadata and pinned dev toolchain into
+  `pyproject.toml` (Python 3.12 and 3.14 CI).
+- Optimized `EarlyStopping`, `PatienceStopping`, and `ClampBounds` callbacks
+  (removed `warnings` overhead, added validation, fast-path `None`,
+  `CallbackResult`, `trigger`, and `full_batch`).
+
+### Removed
+
+- **Breaking:** Removed `opp_ess` from `init.oblesa` and `init.oblesa_pool_size`.
+- Removed `setup.cfg` and `requirements.txt` in favor of `pyproject.toml`.
+
+### Fixed
+
+- Fixed in-place population restoration in `Optimizer._process_callbacks` when
+  `EmptySpaceMutation` rejects moves under `accept='better'`.
+
+## [0.6.0] - 2026-12-03
+
+OBLESA moves to EmptySpaceSearch 0.8.
+
+### Added
+
+- `oblesa(p=...)`: the toroidal $L^p$ metric of ESS.
 - Non-finite scores no longer stop the initialization.
+
+### Changed
+
+- **Breaking:** Requires `EmptySpaceSearch>=0.8.2`. Earlier pyBlindOpt
+  releases declare no upper bound and raise `TypeError` in `oblesa` with
+  ESS 0.8.
+- **Breaking:** `force_weight` is ESS's `fitness_weight`, default 1.0 (was 0.5,
+  a force scale refused at 2.5). Results of the two scales are not comparable.
+- **Breaking:** Defaults `search_mode='auto'` and `radius=None`.
+
+### Removed
+
+- **Breaking:** `oblesa` drops `k_att`, `att_power`, `att_search_mode` and
+  `att_radius`. ESS builds the fitness terrain itself and chooses its
+  neighbourhood.
 
 ### Fixed
 
@@ -31,87 +93,103 @@ OBLESA moves to EmptySpaceSearch 0.8.
 - joblib 1.6 no longer vendors cloudpickle: closures and lambdas run on
   processes again.
 
-## 0.4.0 — 2026-08-06
+## [0.5.0] - 2026-08-28
+
+Search mode forwarding, `rounds=1` default, and a CI-matching venv hook.
+
+### Changed
+
+- **Breaking:** Requires `EmptySpaceSearch>=0.7.1`; `radius_target` defaults to
+  `None` (using ESS's per-mode default).
+- `search_mode`, `radius`, `radius_target`, `att_search_mode` and `att_radius`
+  reach ESS through `_ess_engine`.
+- `rounds` defaults to `1` (OBLESA as published).
+- Added the `venv-matches-ci` pre-commit hook.
+
+## [0.4.0] - 2026-08-06
 
 Maintenance: the packaging metadata is now checked rather than hand-kept, the
 lint gate covers the whole repository, and the empty-space stage is ESS alone.
 
-### Breaking
-
-- **Requires Python 3.12.** The library is current and there is no reason to
-  hold it back three releases; CI runs 3.12 and 3.14.
-- **`pyBlindOpt.emptyspace` removed.** `dart_esa` and `random_esa` were a
-  stand-in used to test whether OBLESA was worth pursuing before ESS was
-  ready. ESS beats dart on both placement and attractiveness and is several
-  times faster, so they measured nothing OBLESA is made of. Dart remains
-  inside EmptySpaceSearch as test scaffolding.
-- **`force` accepts only `'guided'` / `'ess'`.** The `'repulsive'` and
-  `'uniform'` levels went with the module above. A control for an experiment
-  belongs to the harness running it and goes in through `engine=`.
-- **`att_model` defaults to `'auto'`**, following EmptySpaceSearch 0.5.1. It
-  cross-validates the attractiveness models on the pool that was already
-  evaluated, so it costs no objective calls. Which one wins depends on whether
-  the objective is separable — not something the dimension can predict.
-- **Requires `EmptySpaceSearch>=0.5.1`**, and states `numpy>=2.0.0`, which is
-  what ESS has required all along.
-- **Per-module `__version__`, `__email__`, `__url__` and `__status__` are
-  gone.** They live in `pyBlindOpt/__init__.py` only.
-
-### Fixed
-
-- **`pyBlindOpt.__version__` reported the wrong version.** 0.3.0 shipped
-  saying `0.2.0`; eighteen modules said `0.2.0`, one `0.1.0`, one `0.3.0`. It
-  is now read from the installed distribution, so there is one copy and it
-  cannot drift. `test_packaging.py` asserts it against `setup.cfg`.
-- **`__email__` was `mario.antunes@ua.com`**, a domain that does not exist,
-  in all twenty modules. It is `mario.antunes@ua.pt`, and the test pins it to
-  what `setup.cfg` publishes.
-- **`requirements.txt` said `numpy>=1.6.4`** against `setup.cfg`'s
-  `numpy>=1.26.4` — two decades apart — and the `tqdm` floors also disagreed.
-  It is now the runtime dependency list and nothing else, asserted equal to
-  `install_requires` in both directions.
-- **`examples/tune_oblesa.py` passed `callback=stopper.callback`**, which
-  `EarlyStopping` does not have; it defines `__call__`. The tuner raised
-  `AttributeError` on every run. Caught by widening the type gate.
-- `CITATION.cff` was titled `optimization` and carried no version,
-  repository, license or release date, so the released version could not be
-  cited from it.
-
 ### Changed
 
-- **CI lints `src test examples`, not `src`.** The narrower gate reported
-  green over 33 errors in tracked files; `basedpyright` now covers the same
-  three, which is what found the callback bug above.
+- **Breaking:** Requires Python 3.12. The library is current and there is no
+  reason to hold it back three releases; CI runs 3.12 and 3.14.
+- **Breaking:** `force` accepts only `'guided'` / `'ess'`. The `'repulsive'`
+  and `'uniform'` levels went with the module above. A control for an experiment
+  belongs to the harness running it and goes in through `engine=`.
+- **Breaking:** `att_model` defaults to `'auto'`, following EmptySpaceSearch
+  0.5.1. It cross-validates the attractiveness models on the pool that was
+  already evaluated, so it costs no objective calls.
+- **Breaking:** Requires `EmptySpaceSearch>=0.5.1`, and states `numpy>=2.0.0`,
+  which is what ESS has required all along.
+- **CI lints `src test examples`, not `src`.** The narrower gate reported green
+  over 33 errors in tracked files; `basedpyright` now covers the same three,
+  which is what found the callback bug below.
 - `Optimizer.optimize` and the four `Sampler.sample` implementations are
   documented; pdoc rendered them blank before.
 - README documents the class interface — roughly half the public API, and
   previously absent.
 
-## 0.3.0 — OBLESA on the ESS backend
+### Removed
 
-Brought the OBLESA initializer onto the production EmptySpaceSearch backend
-and fixed two defects that were distorting every measurement taken through it.
-
-### Breaking
-
-- **`force_weight` changed units**, `8.0` → `0.5`: EmptySpaceSearch's
-  `attraction_weight`, which scales a pairwise force bounded by a collapse
-  condition and is refused at or above 2.5. No value tuned against the retired
-  dart ladder transfers.
-- **`k_cand` `2048` → `64`**, ESS's own `init_pool`. At `n_pop=30` on
-  rastrigin: 4.5–7.1× faster, bit-identical population at d=32, 64 and 100.
-- `emptyspace.fitness_dart_esa` removed; `force='guided'` resolves to
-  `ess.esa`.
-- `compute_crowding_distance` returns different values at every dimension, so
-  any tuning of `diversity_weight` against the old function needs redoing.
+- **Breaking:** `pyBlindOpt.emptyspace` removed. `dart_esa` and `random_esa`
+  were a stand-in used to test whether OBLESA was worth pursuing before ESS was
+  ready.
+- **Breaking:** Per-module `__version__`, `__email__`, `__url__` and
+  `__status__` are gone. They live in `pyBlindOpt/__init__.py` only.
 
 ### Fixed
 
-- **Crowding distance saturated with dimension.** The `np.inf` endpoint rule
-  is NSGA-II's, for a 2–3 objective front; across a `D`-dimensional decision
-  space it marks up to `2*D` points — 88% of a 120-candidate pool at `D=100`,
-  which then collapsed to one shared constant. All 120 now separate. The
-  assignment was also overwriting its own accumulator.
+- **`pyBlindOpt.__version__` reported the wrong version.** 0.3.0 shipped saying
+  `0.2.0`; eighteen modules said `0.2.0`, one `0.1.0`, one `0.3.0`. It is now
+  read from the installed distribution, so there is one copy and it cannot
+  drift. `test_packaging.py` asserts it against `setup.cfg`.
+- **`__email__` was `mario.antunes@ua.com`**, a domain that does not exist, in
+  all twenty modules. It is `mario.antunes@ua.pt`, and the test pins it to what
+  `setup.cfg` publishes.
+- **`requirements.txt` said `numpy>=1.6.4`** against `setup.cfg`'s
+  `numpy>=1.26.4` — two decades apart — and the `tqdm` floors also disagreed.
+- **`examples/tune_oblesa.py` passed `callback=stopper.callback`**, which
+  `EarlyStopping` does not have; it defines `__call__`. The tuner raised
+  `AttributeError` on every run. Caught by widening the type gate.
+- `CITATION.cff` was titled `optimization` and carried no version, repository,
+  license or release date, so the released version could not be cited from it.
+
+## [0.3.0] - 2026-08-06
+
+OBLESA on the ESS backend. Brought the OBLESA initializer onto the production
+EmptySpaceSearch backend and fixed two defects that were distorting every
+measurement taken through it.
+
+### Changed
+
+- **Breaking:** `force_weight` changed units, `8.0` -> `0.5`:
+  EmptySpaceSearch's `attraction_weight`, which scales a pairwise force bounded
+  by a collapse condition and is refused at or above 2.5.
+- **Breaking:** `k_cand` `2048` -> `64`, ESS's own `init_pool`. At `n_pop=30` on
+  rastrigin: 4.5-7.1x faster, bit-identical population at d=32, 64 and 100.
+- **Breaking:** `compute_crowding_distance` returns different values at every
+  dimension, so any tuning of `diversity_weight` against the old function needs
+  redoing.
+
+### Removed
+
+- **Breaking:** `emptyspace.fitness_dart_esa` removed; `force='guided'`
+  resolves to `ess.esa`.
+
+### Fixed
+
+- **Crowding distance saturated with dimension.** The `np.inf` endpoint rule is
+  NSGA-II's, for a 2-3 objective front; across a `D`-dimensional decision space
+  it marks up to `2*D` points — 88% of a 120-candidate pool at `D=100`, which
+  then collapsed to one shared constant.
 - **The guided engine carried a toroidal metric into its fitness surrogate**,
-  asserting the objective is periodic: a candidate at `x=4.9` took a heavily
-  weighted contribution from a sample at `x=-4.9`. Removed with the engine.
+  asserting the objective is periodic. Removed with the engine.
+
+[Unreleased]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/mariolpantunes/pyBlindOpt/releases/tag/v0.3.0

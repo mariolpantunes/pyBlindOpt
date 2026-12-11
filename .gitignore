@@ -105,6 +105,7 @@ celerybeat.pid
 
 # Environments
 .env
+.slurm.env
 .venv
 env/
 venv/
@@ -133,6 +134,7 @@ dmypy.json
 # Benchmark results: regenerate them, never review them.
 *.json
 examples/out/
+results/
 
 # Agent scratch
 .claude/
