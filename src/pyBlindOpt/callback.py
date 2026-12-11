@@ -362,12 +362,12 @@ class EmptySpaceMutation:
     for fair repulsion) and asks `ess.esa` for $m$ points to replace the $m$
     worst members. The best members are never touched.
 
-    **Callback API & Batch Contract (SPEC):** Returns a :class:`CallbackResult`
+    **Callback API & Batch Contract:** Returns a :class:`CallbackResult`
     without evaluating the candidates directly. By default `accept='better'`
     commits only probes that improve on the replaced member's score (zero extra
     evaluations), and `full_batch=False` re-evaluates only the $m$ changed rows
     (pass `full_batch=True` when the objective requires strict `n_pop` batches,
-    e.g. live neuro-evolution servers; see `SPEC.md`).
+    e.g. live neuro-evolution servers).
 
     **Action:** with stratified anchors $A_s \\subseteq A$ and worst members $W$,
     $$ W \\leftarrow \\mathrm{esa}(A_s, n=m, \\mathrm{fitness}=f(A_s)) $$
