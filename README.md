@@ -150,7 +150,7 @@ dependencies = ["pyBlindOpt @ git+https://github.com/mariolpantunes/pyBlindOpt@m
 Alternatively, you can install a specific version from PyPI:
 
 ```bash
-pyBlindOpt>=0.7.0
+pyBlindOpt>=0.7.1
 ```
 
 ## Examples
@@ -269,6 +269,10 @@ and each algorithm supplies the operators. Subclass `Optimizer` and implement
 `_generate_offspring`, `_selection`, `_update_best` and `_update_iter_params`
 to add one; everything else (bounds, caching, parallel evaluation, history,
 callbacks, seeding) is inherited.
+
+If the algorithm keeps state per individual, such as a personal best or a
+failure count, also implement `_on_population_edit(rows)`. It is called when a
+callback has replaced those individuals, so the state can be reset with them.
 
 Construct with `debug=True` and `optimize()` returns
 `(best_pos, best_score, history)` instead of the pair.

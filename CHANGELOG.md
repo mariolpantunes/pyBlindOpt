@@ -11,6 +11,33 @@ number carries breaking changes.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-23
+
+Optimizers now follow population edits made by callbacks. Seeded runs without
+such edits return the same results as in 0.7.0, except `ArtificialBeeColony`
+where it previously lost its best solution.
+
+### Added
+
+- `Optimizer._on_population_edit(rows)`, a hook called after a callback edit is
+  committed, for optimizers that keep state per individual.
+- `test/test_optimizer_contract.py`, which checks every optimizer and every DE
+  policy against the contract of the base class.
+
+### Fixed
+
+- `ParticleSwarmOptimization` ignored callback edits: an injected solution never
+  reached the global best, and a moved particle kept its old personal best and
+  velocity and was pulled back. Moved particles now restart from the new point.
+- `GWO` and `EGWO` returned the current alpha instead of the best solution found,
+  so a callback that replaced the alpha with a worse wolf lost the best.
+- `ArtificialBeeColony` could abandon a source improved in the same epoch without
+  recording it, which lost the best solution for a small `limit`.
+- `ArtificialBeeColony` kept the failure count of a source that a callback had
+  replaced.
+- `ArtificialBeeColony` evaluated scouts twice, the first time in a batch smaller
+  than `n_pop`. It now makes only `n_pop`-row calls and fewer evaluations.
+
 ## [0.7.0] - 2026-12-11
 
 Dual-scope OBLESA, pure-NumPy SOTA samplers and OBL initializers, structured
@@ -187,7 +214,8 @@ measurement taken through it.
 - **The guided engine carried a toroidal metric into its fitness surrogate**,
   asserting the objective is periodic. Removed with the engine.
 
-[Unreleased]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.4.0...v0.5.0
