@@ -187,6 +187,7 @@ class Optimizer(abc.ABC):
                     if accept == "always":
                         self.pop[changed_mask] = cand_pop[changed_mask]
                         self.scores[changed_mask] = cand_scores
+                        self._on_population_edit(np.flatnonzero(changed_mask))
                         population_changed = True
                     else:
                         # Restore pre-callback rows first so an in-place
@@ -201,6 +202,7 @@ class Optimizer(abc.ABC):
                             keep_idx = changed_idx[better]
                             self.pop[keep_idx] = cand_pop[keep_idx]
                             self.scores[keep_idx] = cand_scores[better]
+                            self._on_population_edit(keep_idx)
                             population_changed = True
 
             if cb_stop:
@@ -249,6 +251,20 @@ class Optimizer(abc.ABC):
         Hook: Update internal params based on current epoch (e.g., inertia, temperature).
         """
 
+    def _on_population_edit(self, rows: np.ndarray):
+        """
+        Hook: a callback has just replaced the individuals at `rows`.
+
+        `self.pop[rows]` and `self.scores[rows]` already hold the new points.
+        Override it in an algorithm that keeps state *per individual* (a
+        personal best, a velocity, a failure count), which would otherwise
+        still describe the individual that was removed. Rows that the callback
+        proposed but the optimizer rejected are not reported.
+
+        Args:
+            rows (np.ndarray): Indices of the committed rows.
+        """
+
     @abc.abstractmethod
     def _generate_offspring(self, epoch: int) -> np.ndarray:
         """
@@ -264,21 +280,19 @@ class Optimizer(abc.ABC):
     @abc.abstractmethod
     def _update_best(self, epoch: int):
         """
-        The Main Optimization Loop (Template Method).
+        Abstract Hook: Update `best_pos` and `best_score` from the population.
 
-        Orchestrates the iterative process:
-        1.  Initialize.
-        2.  For each epoch:
-            * Update parameters (e.g., temperature, inertia).
-            * Generate offspring.
-            * Evaluate and Select.
-            * Update Global Best.
-            * Run Callbacks.
-            * Log History.
-        3.  Cleanup and Return.
+        Called once before the loop (`epoch = -1`), after every selection, and
+        again after a callback edited the population. Two rules keep the
+        returned result correct:
 
-        Returns:
-            tuple: (best_pos, best_score, [history])
+        * the best may only improve, since a callback is free to replace the
+          individual that holds it with a worse one;
+        * it must be read from state that a callback edit reaches, so from
+          `pop` and `scores`, or from state that `_on_population_edit` updates.
+
+        Args:
+            epoch (int): Current iteration, or -1 for the initial population.
         """
 
     def _evolve_once(self, epoch: int):

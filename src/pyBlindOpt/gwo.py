@@ -90,9 +90,12 @@ class GWO(optimizer.Optimizer):
         self.beta_pos = self.pop[b_idx].copy()
         self.gamma_pos = self.pop[g_idx].copy()
 
-        # Update Base Class global best for return value
-        self.best_score = self.alpha_score
-        self.best_pos = self.alpha_pos.copy()
+        # The leaders are the best wolves the pack holds *now*; the returned
+        # best is the best ever found. Greedy selection keeps the two equal
+        # until a callback replaces the alpha with a worse wolf.
+        if self.alpha_score < self.best_score:
+            self.best_score = self.alpha_score
+            self.best_pos = self.alpha_pos.copy()
 
     def _generate_offspring(self, epoch: int) -> np.ndarray:
         """

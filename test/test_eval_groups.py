@@ -26,6 +26,7 @@ import unittest
 
 import numpy as np
 
+import pyBlindOpt.abc_opt as abc_opt
 import pyBlindOpt.aca as aca
 import pyBlindOpt.cs as cs
 import pyBlindOpt.de as de
@@ -62,6 +63,7 @@ class _Recorder:
 #: Every optimizer that evaluates whole populations. `cs` is excluded and
 #: tested separately -- see the module docstring.
 OPTIMIZERS = {
+    "abc": abc_opt.artificial_bee_colony,
     "aca": aca.andean_condor_algorithm,
     "de": de.differential_evolution,
     "ga": ga.genetic_algorithm,
@@ -101,6 +103,13 @@ class TestEvaluationGroups(unittest.TestCase):
                     sorted(set(rec.batches)), [N_POP],
                     f"{name} evaluated groups of "
                     f"{sorted(set(rec.batches))}, expected only {N_POP}")
+
+    def test_abc_scouts_do_not_break_the_group_size(self):
+        """Scouts fire only once `limit` is passed, so force them early."""
+        rec = _Recorder()
+        abc_opt.artificial_bee_colony(rec, self._bounds(), limit=1, n_pop=N_POP,
+                                      n_iter=10, seed=0, verbose=False)
+        self.assertEqual(sorted(set(rec.batches)), [N_POP])
 
     def test_every_initializer_evaluates_in_n_pop_groups(self):
         for name, fn in INITIALIZERS.items():

@@ -111,6 +111,24 @@ class ParticleSwarmOptimization(Optimizer):
         self.pbest = self.pop.copy()
         self.pbest_scores = self.scores.copy()
 
+    def _on_population_edit(self, rows: np.ndarray):
+        """
+        Restarts the particles that a callback has moved.
+
+        A moved particle is a new particle: its $P_{best}$ becomes the new
+        position and its velocity is zero. Keeping the old memory would pull it
+        straight back to the point it was moved away from, and the new position
+        would never reach $G_{best}$, which is read from $P_{best}$.
+
+        $G_{best}$ itself is kept, so nothing already found is lost.
+
+        Args:
+            rows (np.ndarray): Indices of the moved particles.
+        """
+        self.pbest[rows] = self.pop[rows]
+        self.pbest_scores[rows] = self.scores[rows]
+        self.v[rows] = 0.0
+
     def _update_iter_params(self, epoch: int):
         """
         Parameter update hook.

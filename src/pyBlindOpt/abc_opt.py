@@ -46,6 +46,18 @@ class ArtificialBeeColony(Optimizer):
         """
         self.trials = np.zeros(self.n_pop, dtype=int)
 
+    def _on_population_edit(self, rows: np.ndarray):
+        """
+        Resets the failure count of the sources that a callback has replaced.
+
+        The count belongs to the old source; keeping it would let the scout
+        phase abandon the new one before it was ever searched.
+
+        Args:
+            rows (np.ndarray): Indices of the replaced sources.
+        """
+        self.trials[rows] = 0
+
     def _update_iter_params(self, epoch: int):
         """
         Parameter update hook.
@@ -151,6 +163,10 @@ class ArtificialBeeColony(Optimizer):
         scout_mask = self.trials > self.limit
         n_scouts = int(np.count_nonzero(scout_mask))
         if n_scouts:
+            # With a small `limit`, a source improved in this very epoch can
+            # already be exhausted. Record the best before anything is dropped.
+            self._update_best(epoch)
+
             # One draw *per scout*. `get_random_solution` returns a single
             # solution of shape (D,), so assigning it to a boolean-masked
             # block broadcasts the same point to every scout: abandoning k
@@ -159,13 +175,12 @@ class ArtificialBeeColony(Optimizer):
             self.pop[scout_mask] = self.rng.uniform(
                 self.bounds[:, 0], self.bounds[:, 1],
                 size=(n_scouts, self.bounds.shape[0]))
-            # Evaluate immediately to keep self.scores consistent
-            self.scores[scout_mask] = self.evaluate(self.pop[scout_mask])
             self.trials[scout_mask] = 0
 
-        # Return the final state of the population as "offspring"
-        # The base class will re-evaluate this, which is redundant but required
-        # to satisfy the interface strictness.
+        # Return the final state of the population as "offspring". The base
+        # class evaluates it as one full batch, which is what scores the
+        # scouts. Scoring them here as well paid for each one twice, in a
+        # group smaller than `n_pop`.
         return self.pop
 
     def _selection(self, offspring: np.ndarray, offspring_scores: np.ndarray):
