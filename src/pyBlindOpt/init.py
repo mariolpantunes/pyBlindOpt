@@ -15,6 +15,7 @@ import ess  # type: ignore[reportMissingImports]
 import numpy as np
 
 import pyBlindOpt.utils as utils
+from pyBlindOpt.solutions import SolutionTracker
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,25 @@ _OPP_ACTIVE_MODES = ("standard", "quasi", "quasi_reflected", "centroid", "genera
 _OPP_MODES = ("none", *_OPP_ACTIVE_MODES)
 
 
+def _score(
+    points: np.ndarray,
+    objective: collections.abc.Callable,
+    n_pop: int,
+    n_jobs: int,
+    solutions: SolutionTracker | None,
+) -> np.ndarray:
+    """Evaluates `points` in batches of `n_pop` rows and records them in `solutions`."""
+    if points.shape[0] == 0:
+        return np.empty(0)
+    scores = np.concatenate([
+        utils.compute_objective(points[i : i + n_pop], objective, n_jobs)
+        for i in range(0, points.shape[0], n_pop)
+    ])
+    if solutions is not None:
+        solutions.add(points, scores)
+    return scores
+
+
 def _oppose(
     pop: np.ndarray,
     bounds: np.ndarray,
@@ -120,6 +140,7 @@ def _obl_init(
     *,
     mode: str,
     n_rounds: int = 1,
+    solutions: SolutionTracker | None = None,
 ) -> np.ndarray:
     """Shared OBL initializer pipeline with strict `n_pop`-row batching."""
     if n_rounds < 1:
@@ -147,14 +168,8 @@ def _obl_init(
         pop = get_initial_population(n_rounds * n_pop, bounds, sampler)
 
     pop_opp = _oppose(pop, bounds, mode, rng)
-    scores = np.concatenate([
-        utils.compute_objective(pop[i : i + n_pop], objective, n_jobs)
-        for i in range(0, pop.shape[0], n_pop)
-    ])
-    scores_opp = np.concatenate([
-        utils.compute_objective(pop_opp[i : i + n_pop], objective, n_jobs)
-        for i in range(0, pop_opp.shape[0], n_pop)
-    ])
+    scores = _score(pop, objective, n_pop, n_jobs, solutions)
+    scores_opp = _score(pop_opp, objective, n_pop, n_jobs, solutions)
 
     combined_pop = np.vstack((pop, pop_opp))
     combined_scores = np.concatenate((scores, scores_opp))
@@ -173,6 +188,7 @@ def opposition_based(
     seed: int | np.random.Generator | None = 42,
     *,
     n_rounds: int = 1,
+    solutions: SolutionTracker | None = None,
 ) -> np.ndarray:
     """
     Opposition-Based Learning (OBL) Initialization.
@@ -182,7 +198,7 @@ def opposition_based(
     and selects the fittest ``n_pop`` individuals from the ``2 * n_rounds * n_pop`` pool.
     """
     return _obl_init(
-        objective, bounds, population, n_pop, n_jobs, seed, mode="standard", n_rounds=n_rounds
+        objective, bounds, population, n_pop, n_jobs, seed, mode="standard", n_rounds=n_rounds, solutions=solutions
     )
 
 
@@ -194,6 +210,8 @@ def round_init(
     n_rounds: int = 3,
     diversity_weight: float = 0.5,
     n_jobs: int = 1,
+    *,
+    solutions: SolutionTracker | None = None,
 ) -> np.ndarray:
     """
     Tournament-like Initialization.
@@ -214,10 +232,7 @@ def round_init(
     total_candidates = n_pop * n_rounds
     full_pool = sampler.sample(total_candidates, bounds)
 
-    fitness = np.zeros(total_candidates)
-    for i in range(0, total_candidates, n_pop):
-        batch = full_pool[i : i + n_pop]
-        fitness[i : i + n_pop] = utils.compute_objective(batch, objective, n_jobs)
+    fitness = _score(full_pool, objective, n_pop, n_jobs, solutions)
 
     prob_fitness = utils.score_2_probs(fitness)
 
@@ -247,6 +262,7 @@ def quasi_opposition_based(
     seed: int | np.random.Generator | None = 42,
     *,
     n_rounds: int = 1,
+    solutions: SolutionTracker | None = None,
 ) -> np.ndarray:
     """
     Quasi-Opposition Based Learning (QOBL) Initialization.
@@ -256,7 +272,7 @@ def quasi_opposition_based(
     returns the fittest ``n_pop`` individuals from the ``2 * n_rounds * n_pop`` pool.
     """
     return _obl_init(
-        objective, bounds, population, n_pop, n_jobs, seed, mode="quasi", n_rounds=n_rounds
+        objective, bounds, population, n_pop, n_jobs, seed, mode="quasi", n_rounds=n_rounds, solutions=solutions
     )
 
 
@@ -269,6 +285,7 @@ def quasi_reflected_opposition_based(
     seed: int | np.random.Generator | None = 42,
     *,
     n_rounds: int = 1,
+    solutions: SolutionTracker | None = None,
 ) -> np.ndarray:
     """
     Quasi-Reflected Opposition-Based Learning (QROBL) Initialization.
@@ -279,7 +296,7 @@ def quasi_reflected_opposition_based(
     """
     return _obl_init(
         objective, bounds, population, n_pop, n_jobs, seed,
-        mode="quasi_reflected", n_rounds=n_rounds,
+        mode="quasi_reflected", n_rounds=n_rounds, solutions=solutions,
     )
 
 
@@ -292,6 +309,7 @@ def generalized_opposition_based(
     seed: int | np.random.Generator | None = 42,
     *,
     n_rounds: int = 1,
+    solutions: SolutionTracker | None = None,
 ) -> np.ndarray:
     """
     Generalized / Stochastic Opposition-Based Learning (GOBL) Initialization.
@@ -302,7 +320,7 @@ def generalized_opposition_based(
     """
     return _obl_init(
         objective, bounds, population, n_pop, n_jobs, seed,
-        mode="generalized", n_rounds=n_rounds,
+        mode="generalized", n_rounds=n_rounds, solutions=solutions,
     )
 
 
@@ -315,6 +333,7 @@ def centroid_opposition_based(
     seed: int | np.random.Generator | None = 42,
     *,
     n_rounds: int = 1,
+    solutions: SolutionTracker | None = None,
 ) -> np.ndarray:
     """
     Centroid Opposition-Based Learning (COBL) Initialization.
@@ -324,7 +343,7 @@ def centroid_opposition_based(
     """
     return _obl_init(
         objective, bounds, population, n_pop, n_jobs, seed,
-        mode="centroid", n_rounds=n_rounds,
+        mode="centroid", n_rounds=n_rounds, solutions=solutions,
     )
 
 
@@ -582,6 +601,7 @@ def oblesa(
     scope: str = "dual",
     local_fraction: float = 0.25,
     envelope_pad: float = 0.0,
+    solutions: SolutionTracker | None = None,
 ) -> np.ndarray:
     """
     OBLESA (Opposition-Based Learning with Empty Space Search) Initialization.
@@ -637,6 +657,8 @@ def oblesa(
             this an ablation rather than a comparison of two methods.
         seed (int | Generator | None): Random seed or Generator instance.
         n_jobs (int): Number of parallel jobs for objective evaluation.
+        solutions (SolutionTracker | None): Receives every evaluated point, the
+            ones that selection discards included.
         n_ess (int | None): Size of the empty-space block. Defaults to `n_pop`.
             Zero disables the stage, reducing this to OBL under `selection`.
 
@@ -808,9 +830,7 @@ def oblesa(
     # pinned device batch, a licence metered per call. This stage is the
     # sampler population stacked with its opposition, so it is `2 * n_pop`
     # rows and used to go over in a single call.
-    obl_scores = np.concatenate([
-        utils.compute_objective(combined_samples[i:i + n_pop], objective, n_jobs)
-        for i in range(0, combined_samples.shape[0], n_pop)])
+    obl_scores = _score(combined_samples, objective, n_pop, n_jobs, solutions)
 
     # Only keywords the engine declares are forwarded. `ess.esa` declares
     # nothing and pushes anything it does not recognise into its metric
@@ -858,10 +878,7 @@ def oblesa(
                 eng_kw["scores"] = step_scores
             emp_pop = probe(step_pop, step_box, n=n_ess, seed=rng, **eng_kw)
 
-            emp_scores = np.concatenate([
-                utils.compute_objective(emp_pop[i:i + n_pop], objective, n_jobs)
-                for i in range(0, emp_pop.shape[0], n_pop)]) if emp_pop.shape[0] \
-                else np.empty(0)
+            emp_scores = _score(emp_pop, objective, n_pop, n_jobs, solutions)
 
             population = np.vstack((population, emp_pop))
             scores = np.concatenate((scores, emp_scores))

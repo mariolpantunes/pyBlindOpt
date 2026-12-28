@@ -11,6 +11,40 @@ number carries breaking changes.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-28
+
+A callback now reports what it did, and the optimizer decides what that costs.
+Evaluations spent by callbacks are part of the run's budget. Seeded runs whose
+callbacks spend no evaluations return the same results as in 0.7.1.
+
+### Added
+
+- `CallbackResult.scores` and `CallbackResult.n_evals`: a callback that measured
+  its own points hands over the scores, and they are not evaluated again.
+- `pyBlindOpt.solutions.SolutionTracker`, a bounded memory of every evaluated
+  solution, rejected ones included. `Optimizer` and all objective-aware
+  initializers accept it as `solutions=`.
+- `callback.GuidedRestart`, which restarts the worst members of a stalled run
+  inside and outside the box of the best solutions, guided by the tracker.
+- `callback.ProgressTrigger`, which compares the gain over the last window with
+  the window before it, so it depends on neither the offset nor the scale of the
+  objective.
+- `pyBlindOpt.transforms.KumaraswamyTransform`, the elite-box map used by
+  `GuidedRestart`.
+- `Optimizer._epoch_evals(epoch)`, a hook for algorithms that do not evaluate
+  exactly one population per epoch.
+
+### Changed
+
+- **Breaking:** evaluations made by callbacks, or by the optimizer on their
+  edits, are paid with the last epochs of the run. They used to be added on top
+  of `n_iter`. This affects every callback that edits the population. `n_iter`
+  shrinks on the optimizer when that happens.
+
+### Deprecated
+
+- `callback.EmptySpaceMutation`, to be removed in 0.9.0. Use `GuidedRestart`.
+
 ## [0.7.1] - 2026-12-23
 
 Optimizers now follow population edits made by callbacks. Seeded runs without
@@ -214,7 +248,8 @@ measurement taken through it.
 - **The guided engine carried a toroidal metric into its fitness surrogate**,
   asserting the objective is periodic. Removed with the engine.
 
-[Unreleased]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.5.0...v0.6.0

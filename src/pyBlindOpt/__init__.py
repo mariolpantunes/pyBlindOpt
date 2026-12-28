@@ -43,6 +43,8 @@ except importlib.metadata.PackageNotFoundError:  # pragma: no cover
 import pyBlindOpt.callback as callback
 import pyBlindOpt.functions as functions
 import pyBlindOpt.init as init
+import pyBlindOpt.solutions as solutions
+import pyBlindOpt.transforms as transforms
 import pyBlindOpt.utils as utils
 from pyBlindOpt.abc_opt import ArtificialBeeColony, artificial_bee_colony
 from pyBlindOpt.aca import AndeanCondorAlgorithm, andean_condor_algorithm
@@ -94,5 +96,7 @@ __all__ = [
     # Algorithms (Functions)
     "random_search",
     "simulated_annealing",
+    "solutions",
+    "transforms",
     "utils",
 ]

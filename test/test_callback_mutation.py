@@ -459,7 +459,8 @@ class TestEmptySpaceMutation(unittest.TestCase):
         self.assertLess(score, 1e-3)
         self.assertEqual(len(best), 3)
         self.assertGreater(cb.events, 0)
-        self.assertEqual(sum(calls), 16 + 40 * 16 + cb.replaced)
+        # The replaced members are paid for with the last epochs, not on top.
+        self.assertEqual(sum(calls), 16 + 40 * 16 + cb.replaced - 16 * -(-cb.replaced // 16))
 
     def test_works_with_any_optimizer(self):
         from pyBlindOpt import ga, gwo, hho, pso

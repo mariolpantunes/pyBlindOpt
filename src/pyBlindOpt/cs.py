@@ -66,6 +66,11 @@ class CuckooSearch(Optimizer):
             self.best_score = self.scores[best_idx]
             self.best_pos = self.pop[best_idx].copy()
 
+    def _epoch_evals(self, epoch: int) -> float:
+        """One population plus the nests expected to be abandoned."""
+        del epoch
+        return (1.0 + self.pa) * self.n_pop
+
     def _generate_offspring(self, epoch: int) -> np.ndarray:
         """
         Generates new Cuckoo solutions via Lévy Flights.

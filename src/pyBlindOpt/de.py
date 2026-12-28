@@ -1471,6 +1471,8 @@ class DifferentialEvolution(Optimizer):
                 logger.warning(spec.note.format(policy=self.policy))
         #: Objective evaluations consumed, for a population schedule.
         self._nfe = 0
+        #: Population size of each generation, extended by `_epoch_evals`.
+        self._epoch_sizes: list[int] = []
         #: Per-generation memo for `_base_vector`; see there.
         self._pbest_cache = {}
         #: Filled by `_generate_offspring`, consumed by `_selection`.
@@ -1487,7 +1489,26 @@ class DifferentialEvolution(Optimizer):
         run is scheduled against the same total it is replacing.
         """
         self._nfe = 0
+        self._epoch_sizes = [self.n_pop]
         self.policy.set_budget(self.n_pop * self.n_iter)
+
+    def _epoch_evals(self, epoch: int) -> float:
+        """`policy.n_trials` populations, of the size scheduled for `epoch`.
+
+        A population schedule is a function of the evaluations spent, so the
+        size at a later generation follows from replaying it.
+        """
+        n_trials = max(1, getattr(self.policy, "n_trials", 1))
+        target_fn = getattr(self.policy, "target_n_pop", None)
+        if target_fn is None:
+            return self.n_pop * n_trials
+        sizes = self._epoch_sizes
+        nfe = n_trials * sum(sizes)
+        while len(sizes) <= epoch:
+            target = target_fn(nfe)
+            sizes.append(sizes[-1] if target is None else min(sizes[-1], target))
+            nfe += n_trials * sizes[-1]
+        return sizes[epoch] * n_trials
 
     def _update_best(self, epoch: int):
         """

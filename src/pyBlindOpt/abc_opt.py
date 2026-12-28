@@ -79,6 +79,11 @@ class ArtificialBeeColony(Optimizer):
             self.best_score = self.scores[best_idx]
             self.best_pos = self.pop[best_idx].copy()
 
+    def _epoch_evals(self, epoch: int) -> float:
+        """Employed bees, onlookers and the final population."""
+        del epoch
+        return 3 * self.n_pop
+
     def _search_phase(self, indices):
         """
         Performs the neighbor search (Employed/Onlooker logic).

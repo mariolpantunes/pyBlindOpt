@@ -24,6 +24,7 @@ import tqdm
 import pyBlindOpt.callback as callback
 import pyBlindOpt.init as init
 import pyBlindOpt.utils as utils
+from pyBlindOpt.solutions import SolutionTracker
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,7 @@ class Optimizer(abc.ABC):
         debug: bool = False,
         verbose: bool = False,
         seed: int | np.random.Generator | utils.Sampler | None = None,
+        solutions: SolutionTracker | None = None,
     ):
         """
         Initializes the optimizer infrastructure.
@@ -57,10 +59,15 @@ class Optimizer(abc.ABC):
         Args:
             objective: Target function.
             bounds: Search space constraints.
-            n_iter: Max epochs.
+            n_iter: Max epochs. Evaluations spent by callbacks are paid with
+                the last ones, see `_charge`.
             n_pop: Population size.
             cached: Enable disk caching for objective.
+            solutions: Tracker that receives every solution this optimizer
+                evaluates, rejected offspring included. Share it with the
+                initializer and with callbacks that read it.
         """
+        self.solutions = solutions
         self.objective = objective
         self.bounds = bounds
         self.n_iter = n_iter
@@ -90,6 +97,9 @@ class Optimizer(abc.ABC):
         # 5. Global Best Tracking (Subclasses must update these)
         self.best_pos = None
         self.best_score = np.inf
+
+        # Callback evaluations that no epoch has paid for yet
+        self._debt = 0.0
 
         # 6. Setup History & Callbacks
         self.history = np.zeros((n_iter, 3)) if debug else None
@@ -127,7 +137,10 @@ class Optimizer(abc.ABC):
 
         Handles parallelization and caching logic via `utils.compute_objective`.
         """
-        return utils.compute_objective(population, self.objective_cache, self.n_jobs)
+        scores = utils.compute_objective(population, self.objective_cache, self.n_jobs)
+        if self.solutions is not None:
+            self.solutions.add(population, scores)
+        return scores
 
     def _check_bounds(self, population: np.ndarray) -> np.ndarray:
         """
@@ -137,79 +150,113 @@ class Optimizer(abc.ABC):
 
     def _process_callbacks(self, epoch: int) -> tuple[bool, bool]:
         """
-        Executes all registered callbacks.
+        Runs the callbacks, commits their edits and charges their evaluations.
 
         Returns:
             stop_signal (bool): If True, aborts the loop.
             population_changed (bool): If True, indicates a callback modified the population.
         """
-        stop_signal = False
         population_changed = False
 
         for c in self.callbacks:
-            pre_callback_pop = self.pop.copy()
+            before = self.pop.copy()
             res = c(epoch, self.scores, self.pop)
 
-            if isinstance(res, (bool, np.bool_)):
-                if res:
-                    stop_signal = True
-                    break
-                continue
-
+            if isinstance(res, np.ndarray):
+                res = callback.CallbackResult(population=res)
             if isinstance(res, callback.CallbackResult):
-                new_pop = res.population
-                accept = res.accept
-                full_batch = res.full_batch
-                cb_stop = res.stop
-            elif isinstance(res, np.ndarray):
-                new_pop = res
-                accept = "always"
-                full_batch = False
-                cb_stop = False
+                self._charge(epoch, res.n_evals)
+                if res.population is not None:
+                    population_changed |= self._commit_edit(epoch, before, res)
+                stop = res.stop
             else:
-                continue
+                stop = isinstance(res, (bool, np.bool_)) and bool(res)
 
-            if new_pop is not None:
-                if new_pop.shape != self.pop.shape:
-                    raise ValueError(
-                        f"Callback changed pop shape {self.pop.shape}->{new_pop.shape}"
-                    )
+            if stop:
+                return True, population_changed
 
-                changed_mask = np.any(new_pop != pre_callback_pop, axis=1)
-                if np.any(changed_mask):
-                    cand_pop = pre_callback_pop.copy()
-                    cand_pop[changed_mask] = self._check_bounds(new_pop[changed_mask])
-                    if full_batch:
-                        cand_scores = self.evaluate(cand_pop)[changed_mask]
-                    else:
-                        cand_scores = self.evaluate(cand_pop[changed_mask])
+        return False, population_changed
 
-                    if accept == "always":
-                        self.pop[changed_mask] = cand_pop[changed_mask]
-                        self.scores[changed_mask] = cand_scores
-                        self._on_population_edit(np.flatnonzero(changed_mask))
-                        population_changed = True
-                    else:
-                        # Restore pre-callback rows first so an in-place
-                        # mutating callback cannot leave rejected rows behind.
-                        self.pop = pre_callback_pop
-                        changed_idx = np.flatnonzero(changed_mask)
-                        old_scores = self.scores[changed_idx]
-                        better = np.isfinite(cand_scores) & (
-                            ~np.isfinite(old_scores) | (cand_scores < old_scores)
-                        )
-                        if np.any(better):
-                            keep_idx = changed_idx[better]
-                            self.pop[keep_idx] = cand_pop[keep_idx]
-                            self.scores[keep_idx] = cand_scores[better]
-                            self._on_population_edit(keep_idx)
-                            population_changed = True
+    def _commit_edit(
+        self, epoch: int, before: np.ndarray, edit: callback.CallbackResult
+    ) -> bool:
+        """
+        Applies a population edit made by a callback.
 
-            if cb_stop:
-                stop_signal = True
-                break
+        Args:
+            epoch (int): Current iteration.
+            before (np.ndarray): The population the callback was given.
+            edit (CallbackResult): Its result, with a population.
 
-        return stop_signal, population_changed
+        Returns:
+            bool: True if at least one row was replaced.
+        """
+        new_pop = edit.population
+        assert new_pop is not None
+        if new_pop.shape != before.shape:
+            raise ValueError(
+                f"Callback changed pop shape {before.shape}->{new_pop.shape}"
+            )
+        rows = np.flatnonzero(np.any(new_pop != before, axis=1))
+        if rows.size == 0:
+            return False
+
+        points = self._check_bounds(new_pop[rows])
+        if edit.scores is not None:
+            if not np.array_equal(points, new_pop[rows]):
+                raise ValueError("Callback returned scores for points outside the bounds")
+            scores = np.asarray(edit.scores, dtype=float)[rows]
+        elif edit.full_batch:
+            batch = before.copy()
+            batch[rows] = points
+            scores = self.evaluate(batch)[rows]
+            self._charge(epoch, before.shape[0])
+        else:
+            scores = self.evaluate(points)
+            self._charge(epoch, rows.size)
+
+        # A callback may have edited `self.pop` in place. Going back to the
+        # copy leaves no trace of the rows that are not committed.
+        self.pop = before
+        if edit.accept == "better":
+            old = self.scores[rows]
+            better = np.isfinite(scores) & (~np.isfinite(old) | (scores < old))
+            rows, points, scores = rows[better], points[better], scores[better]
+            if rows.size == 0:
+                return False
+        self.pop[rows] = points
+        self.scores[rows] = scores
+        self._on_population_edit(rows)
+        return True
+
+    def _epoch_evals(self, epoch: int) -> float:
+        """
+        Hook: objective evaluations that generation `epoch` costs.
+
+        Override it in an algorithm that does not evaluate exactly one
+        population per generation, so callback evaluations buy the right number
+        of epochs. An expected value is fine when the cost is random.
+        """
+        del epoch
+        return self.n_pop
+
+    def _charge(self, epoch: int, n_evals: int) -> None:
+        """
+        Pays for `n_evals` callback evaluations by removing the last epochs.
+
+        A run of `n_iter` epochs is a budget of evaluations, and callbacks spend
+        from the same budget. A part of an epoch costs the whole epoch, and what
+        is left of it counts towards the next charge. `n_iter` itself shrinks,
+        so a schedule that reads it (the decay in GWO) still reaches its end.
+
+        Args:
+            epoch (int): Current iteration; it is never removed.
+            n_evals (int): Evaluations to pay for.
+        """
+        self._debt += n_evals
+        while self._debt > 0 and self.n_iter > epoch + 1:
+            self._debt -= self._epoch_evals(self.n_iter - 1)
+            self.n_iter -= 1
 
     def _update_history(self, epoch: int):
         """
@@ -330,7 +377,8 @@ class Optimizer(abc.ABC):
         2. generate offspring, clip to bounds, evaluate;
         3. select survivors;
         4. update the incumbent best;
-        5. run callbacks, which may stop the run or edit the population;
+        5. run callbacks, which may stop the run or edit the population, and
+           whose evaluations are paid with the last epochs of the run;
         6. append to `history`.
 
         A callback that edits the population triggers an immediate
@@ -384,7 +432,9 @@ class Optimizer(abc.ABC):
                 # 6. Logging
                 self._update_history(epoch)
 
-                if stop_signal:
+                # Callback evaluations may have used up the remaining epochs
+                pbar.total = self.n_iter
+                if stop_signal or epoch + 1 >= self.n_iter:
                     break
         finally:
             self.cleanup()

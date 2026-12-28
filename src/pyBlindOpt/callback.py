@@ -4,17 +4,27 @@ Optimization Callback Utilities.
 
 Provides ready-to-use callbacks that can be injected into the `Optimizer` loop
 to modify behavior (e.g., Early Stopping).
+
+A callback reports, and the optimizer decides. A callback may propose a new
+population, hand over the scores it already measured and state how many
+evaluations it spent; it never touches the loop. The optimizer commits the edit
+and pays for the evaluations with its own last epochs.
 """
 
 
+import bisect
 import collections.abc
 import dataclasses
 import typing
+import warnings
 
 import ess  # type: ignore[reportMissingImports]
 import numpy as np
 
+import pyBlindOpt.init as init
 import pyBlindOpt.utils as utils
+from pyBlindOpt.solutions import SolutionTracker
+from pyBlindOpt.transforms import KumaraswamyTransform
 
 #: Trigger callable deciding whether an action callback should fire at `epoch`.
 Trigger = collections.abc.Callable[[int, np.ndarray, np.ndarray], bool]
@@ -41,16 +51,30 @@ class CallbackResult:
         full_batch: If ``True``, evaluate the full ``n_pop`` population rather
             than only the changed rows, preserving the strict ``n_pop`` batch
             invariant for live neuro-evolution objectives.
+        scores: Objective values aligned with `population`, shape ``(n_pop,)``,
+            when the callback has already measured the rows it changed; only
+            those entries are read. ``None`` asks the optimizer to evaluate them.
+        n_evals: Objective evaluations the callback spent itself, discarded
+            points included. The optimizer pays for them with its last epochs,
+            as it does for the evaluations it makes on behalf of an edit.
     """
 
     stop: bool = False
     population: np.ndarray | None = None
     accept: typing.Literal["always", "better"] = "always"
     full_batch: bool = False
+    scores: np.ndarray | None = None
+    n_evals: int = 0
 
     def __post_init__(self) -> None:
         if self.accept not in ("always", "better"):
             raise ValueError(f"accept must be 'always' or 'better', got {self.accept!r}")
+        if self.n_evals < 0:
+            raise ValueError(f"n_evals must be >= 0, got {self.n_evals}")
+        if self.scores is not None and (
+            self.population is None or len(self.scores) != len(self.population)
+        ):
+            raise ValueError("scores needs a population with the same number of rows")
 
 
 class PeriodicTrigger:
@@ -157,6 +181,64 @@ class StagnationTrigger:
             self.stagnation = 0
             return True
         return False
+
+
+class ProgressTrigger:
+    """
+    Fires when progress over the last `window` epochs has nearly stopped.
+
+    The gain of the best score over the last window is compared with the gain
+    over the window before it:
+
+    $$ f_{t-w} - f_t \\le r \\cdot (f_{t-2w} - f_{t-w}) $$
+
+    Both the offset and the scale of the objective cancel out, so no tolerance
+    has to be tuned per problem. Events are at least `window` epochs apart.
+    """
+
+    def __init__(self, window: int = 25, *, ratio: float = 0.01) -> None:
+        """
+        Args:
+            window (int): Epochs per window, at least 1. About a fifth of the
+                run is a good start.
+            ratio (float): Share $r$ of the earlier gain that still counts as
+                stalled, non-negative.
+        """
+        if window < 1:
+            raise ValueError(f"window must be at least 1, got {window}")
+        if ratio < 0.0:
+            raise ValueError(f"ratio must be non-negative, got {ratio}")
+        self.window = int(window)
+        self.ratio = float(ratio)
+        self._epochs: list[int] = []
+        self._best: list[float] = []
+        self._last_fired: int | None = None
+
+    def __call__(self, epoch: int, fitness: np.ndarray, population: np.ndarray) -> bool:
+        del population
+        # `fmin` skips NaN.
+        best = float(np.fmin.reduce(fitness, initial=np.inf))
+        if self._best:
+            best = min(self._best[-1], best)
+        self._epochs.append(epoch)
+        self._best.append(best)
+
+        # Last record at or before the start of each window. Older ones are
+        # never needed again.
+        old = bisect.bisect_right(self._epochs, epoch - 2 * self.window) - 1
+        if old < 0:
+            return False
+        if old > 0:
+            del self._epochs[:old], self._best[:old]
+        if self._last_fired is not None and epoch - self._last_fired < self.window:
+            return False
+        mid = bisect.bisect_right(self._epochs, epoch - self.window) - 1
+        if not np.isfinite(self._best[0]):
+            return False
+        if self._best[mid] - best > self.ratio * (self._best[0] - self._best[mid]):
+            return False
+        self._last_fired = epoch
+        return True
 
 
 class EarlyStopping:
@@ -346,9 +428,251 @@ class ClampBounds:
         )
 
 
+class GuidedRestart:
+    """
+    Restarts the worst members of a stalled run at points guided by its history.
+
+    It repeats the exploration step of the initialization with more
+    information. When `trigger` fires, `n_batches` populations of candidates are
+    placed among all the solutions evaluated so far, good and bad, and scored:
+
+    * **exploit**: a share `exploit_fraction` of each batch goes inside the
+      bounding box of the best solutions, through a `KumaraswamyTransform` that
+      follows how those solutions are distributed;
+    * **explore**: the rest goes to the search space outside that box.
+
+    The best candidates of each part, blended with crowding, replace all but the
+    top `keep_fraction` of the population. Each part keeps its share, so the
+    usually better inside points cannot crowd out the exploration.
+
+    **Budget:** the callback returns the scores it measured and their number, so
+    nothing is evaluated twice and the optimizer pays with its last epochs.
+    Every objective call has exactly `n_pop` rows.
+
+    Example:
+        >>> tracker = SolutionTracker(bounds)
+        >>> population = init.oblesa(f, bounds, n_pop=30, solutions=tracker)
+        >>> differential_evolution(
+        ...     f, bounds, population=population, n_iter=200, solutions=tracker,
+        ...     callback=GuidedRestart(f, bounds, solutions=tracker))
+    """
+
+    def __init__(
+        self,
+        objective: collections.abc.Callable,
+        bounds: np.ndarray,
+        *,
+        solutions: SolutionTracker | None = None,
+        trigger: Trigger | None = None,
+        keep_fraction: float = 0.5,
+        exploit_fraction: float = 0.5,
+        elite_fraction: float = 0.1,
+        n_batches: int = 2,
+        accept: typing.Literal["always", "better"] = "always",
+        fitness_weight: float = 1.0,
+        diversity_weight: float = 0.25,
+        k_cand: int = 64,
+        p: float = 1.0,
+        engine: collections.abc.Callable | None = None,
+        max_evals: int | None = None,
+        n_jobs: int = 1,
+        seed: int | np.random.Generator | None = None,
+    ) -> None:
+        """
+        Args:
+            objective (Callable): The function being minimized.
+            bounds (np.ndarray): The min/max bounds matrix, shape $(D, 2)$.
+            solutions (SolutionTracker | None): The tracker that the optimizer
+                fills; pass the same object to both, and to the initializer.
+                ``None`` keeps a private one, which only sees the population
+                that survives each epoch.
+            trigger (Trigger | None): Decides when to restart. It is called with
+                the generation, which is the number of evaluations made by the
+                optimizer over `n_pop`, whatever an epoch costs. ``None`` uses
+                ``ProgressTrigger()``.
+            keep_fraction (float): Share of the population that is never
+                replaced, in $(0, 1)$; at least the best three.
+            exploit_fraction (float): Share of the candidates placed inside the
+                elite box, in $[0, 1]$.
+            elite_fraction (float): Share of the tracked solutions that defines
+                the elite box, in $(0, 1]$; at least eight.
+            n_batches (int): Populations of candidates scored per event.
+            accept (str): Forwarded in `CallbackResult`: ``'always'`` or
+                ``'better'``.
+            fitness_weight (float): Weight of the terrain in the placement.
+            diversity_weight (float): Weight of crowding when candidates are
+                selected, see `utils.select_indices`.
+            k_cand (int): Candidates per placement (`ess.esa` ``init_pool``).
+            p (float): Exponent of the toroidal $L^p$ metric in $(0, 1]$.
+            engine (Callable | None): Placement engine with the contract of
+                `init.oblesa`. ``None`` is Empty Space Search;
+                `init.uniform_engine` is the matching null.
+            max_evals (int | None): No event starts if its evaluations would
+                take ``solutions.n_evals`` above this total.
+            n_jobs (int): Parallel jobs, see `utils.compute_objective`.
+            seed (int | np.random.Generator | None): Source of randomness.
+        """
+        if not 0.0 < keep_fraction < 1.0:
+            raise ValueError(f"keep_fraction must be in (0, 1), got {keep_fraction}")
+        if not 0.0 <= exploit_fraction <= 1.0:
+            raise ValueError(f"exploit_fraction must be in [0, 1], got {exploit_fraction}")
+        if not 0.0 < elite_fraction <= 1.0:
+            raise ValueError(f"elite_fraction must be in (0, 1], got {elite_fraction}")
+        if n_batches < 1:
+            raise ValueError(f"n_batches must be at least 1, got {n_batches}")
+        if accept not in ("always", "better"):
+            raise ValueError(f"accept must be 'always' or 'better', got {accept!r}")
+        arr = np.array(bounds, dtype=float)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError(f"bounds must have shape (D, 2), got {arr.shape}")
+        if np.any(arr[:, 0] > arr[:, 1]):
+            raise ValueError("bounds lower values must not exceed upper values")
+
+        self.objective = objective
+        self.bounds = arr
+        self.rng = np.random.default_rng(seed)
+        self._private = solutions is None
+        self.solutions = SolutionTracker(arr, seed=self.rng) if solutions is None else solutions
+        self.trigger: Trigger = ProgressTrigger() if trigger is None else trigger
+        self.keep_fraction = float(keep_fraction)
+        self.exploit_fraction = float(exploit_fraction)
+        self.elite_fraction = float(elite_fraction)
+        self.n_batches = int(n_batches)
+        self.accept: typing.Literal["always", "better"] = accept
+        self.diversity_weight = float(diversity_weight)
+        self.engine = init._ess_engine if engine is None else engine
+        self._engine_options = {"fitness_weight": fitness_weight, "k_cand": k_cand, "p": p}
+        self.max_evals = max_evals
+        self.n_jobs = n_jobs
+        self.transform = KumaraswamyTransform()
+
+        #: Restarts so far, and the objective evaluations they spent.
+        self.events = 0
+        self.n_evals = 0
+        self._n_pop: int | None = None
+        self._last_total = -1
+
+    def _generation(self, n_pop: int) -> int:
+        """Populations evaluated by the optimizer, without those of this callback."""
+        total = self.solutions.n_evals
+        if total == self._last_total:
+            raise RuntimeError(
+                "`solutions` did not grow since the last epoch: pass the same "
+                "SolutionTracker to the optimizer as `solutions=`"
+            )
+        self._last_total = total
+        # The first size, because L-SHADE shrinks the population.
+        self._n_pop = self._n_pop or n_pop
+        return (total - self.n_evals) // self._n_pop
+
+    def _place(self, points: np.ndarray, scores: np.ndarray, box: np.ndarray, n: int) -> np.ndarray:
+        """Asks the engine for `n` points in `box`, given what is already there."""
+        return self.engine(points, box, n=n, seed=self.rng, scores=scores, **self._engine_options)
+
+    def _inside(self, elites: np.ndarray, n: int) -> np.ndarray:
+        """`n` points in the bounding box of the solutions at `elites`."""
+        x, f = self.solutions.positions, self.solutions.scores
+        tf = self.transform.fit(x[elites], self.bounds)
+        rows = np.flatnonzero(np.all((x >= tf.box[:, 0]) & (x <= tf.box[:, 1]), axis=1))
+        placed = self._place(tf.encode(x[rows]), f[rows], tf.latent_box, n)
+        return utils.check_bounds(tf.decode(placed), self.bounds)
+
+    def _outside(self, elites: np.ndarray, n: int) -> np.ndarray:
+        """`n` points in the search space outside the box of the solutions at `elites`."""
+        x = self.solutions.positions
+        out = self._place(x, self.solutions.scores, self.bounds, n)
+        lo, hi = np.min(x[elites], axis=0), np.max(x[elites], axis=0)
+        room = np.column_stack((lo - self.bounds[:, 0], self.bounds[:, 1] - hi)).ravel()
+        if not np.any(room > 0.0):
+            return out
+        # A point inside leaves through one random side, chosen by the room behind it.
+        for i in np.flatnonzero(np.all((out >= lo) & (out <= hi), axis=1)):
+            side = int(self.rng.choice(room.size, p=room / room.sum()))
+            d, upper = divmod(side, 2)
+            shift = room[side] * (1.0 - self.rng.random())
+            out[i, d] = hi[d] + shift if upper else lo[d] - shift
+        return utils.check_bounds(out, self.bounds)
+
+    def _candidates(self, n_pop: int) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Places and scores all batches; returns `(points, scores)` of each part."""
+        n_in = round(self.exploit_fraction * n_pop)
+        parts = [(self._inside, n_in), (self._outside, n_pop - n_in)]
+        parts = [(place, n) for place, n in parts if n > 0]
+        batches = []
+        for _ in range(self.n_batches):
+            # Later batches are placed knowing the scores of the earlier ones.
+            f = self.solutions.scores
+            k = min(f.size, max(8, round(self.elite_fraction * f.size)))
+            elites = np.argsort(np.where(np.isfinite(f), f, np.inf), kind="stable")[:k]
+            points = np.vstack([place(elites, n) for place, n in parts])
+            scores = utils.compute_objective(points, self.objective, self.n_jobs)
+            self.solutions.add(points, scores)
+            batches.append((points, scores))
+        self.n_evals += self.n_batches * n_pop
+        x = np.stack([points for points, _ in batches])
+        f = np.stack([scores for _, scores in batches])
+        ends = np.cumsum([n for _, n in parts])
+        return [
+            (x[:, end - n : end].reshape(-1, x.shape[2]), f[:, end - n : end].ravel())
+            for end, (_, n) in zip(ends, parts, strict=True)
+        ]
+
+    def __call__(
+        self, epoch: int, fitness: np.ndarray, population: np.ndarray
+    ) -> CallbackResult | None:
+        """
+        Restarts the worst members when `trigger` fires.
+
+        Returns:
+            CallbackResult | None: The scored edit at an event, else ``None``.
+        """
+        del epoch
+        n_pop = population.shape[0]
+        if self._private:
+            self.solutions.add(population, fitness)
+        fire = self.trigger(self._generation(n_pop), fitness, population)
+        cost = self.n_batches * n_pop
+        n_keep = max(3, min(n_pop - 1, round(self.keep_fraction * n_pop)))
+        if (
+            not fire
+            or n_keep >= n_pop
+            or (self.max_evals is not None and self.solutions.n_evals + cost > self.max_evals)
+        ):
+            return None
+
+        clean = np.where(np.isfinite(fitness), fitness, np.inf)
+        replaced = np.argsort(clean, kind="stable")[n_keep:]
+        pools = self._candidates(n_pop)
+        takes = [replaced.size]
+        if len(pools) == 2:
+            share = max(1, round(self.exploit_fraction * replaced.size))
+            first = min(replaced.size - 1, share)
+            takes = [first, replaced.size - first]
+        points, scores = [], []
+        for (x, f), n_take in zip(pools, takes, strict=True):
+            best = utils.select_indices(
+                x, f, n_take, diversity_weight=self.diversity_weight, rng=self.rng
+            )
+            points.append(x[best])
+            scores.append(f[best])
+
+        edited, edited_scores = population.copy(), fitness.copy()
+        edited[replaced] = np.vstack(points)
+        edited_scores[replaced] = np.concatenate(scores)
+        self.events += 1
+        return CallbackResult(
+            population=edited, accept=self.accept, scores=edited_scores, n_evals=cost
+        )
+
+
 class EmptySpaceMutation:
     """
     Replaces the worst members by points that ESS places in unexplored space.
+
+    .. deprecated:: 0.8.0
+        Use `GuidedRestart`. At an equal evaluation budget this callback does
+        not improve on the same optimizer without it, because it only knows the
+        survivors of each epoch. It will be removed in 0.9.0.
 
     **Every epoch** the callback archives unique evaluated points (positions
     and scores) and tracks generic optimization-progress signals: stagnation
@@ -439,6 +763,11 @@ class EmptySpaceMutation:
             ValueError: If an argument is outside its valid range or a
                 `log_dims` dimension is not strictly positive.
         """
+        warnings.warn(
+            "EmptySpaceMutation is deprecated and will be removed in 0.9.0; use GuidedRestart",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if not 0.0 < fraction < 1.0:
             raise ValueError(f"fraction must be in (0, 1), got {fraction}")
         if scope not in ("global", "envelope", "adaptive"):

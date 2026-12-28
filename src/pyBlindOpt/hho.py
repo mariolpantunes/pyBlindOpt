@@ -65,6 +65,11 @@ class HarrisHawksOptimization(Optimizer):
             self.best_score = self.scores[best_idx]
             self.best_pos = self.pop[best_idx].copy()
 
+    def _epoch_evals(self, epoch: int) -> float:
+        """Offspring plus the two dive probes, which late epochs nearly always need."""
+        del epoch
+        return 3 * self.n_pop
+
     def _generate_offspring(self, epoch: int) -> np.ndarray:
         """
         Generates new positions based on the HHO phases.
