@@ -3,7 +3,7 @@ Shared memory of evaluated solutions.
 
 `SolutionTracker` is an explicit object that the caller creates once and hands to
 the initializer, the optimizer and the callbacks as `solutions=`. The first two
-fill it, and callbacks read it, so a guided restart sees every point that was
+fill it, and callbacks read it, so a stagnation callback sees every point that was
 paid for, including the ones that selection rejected.
 """
 

@@ -282,19 +282,19 @@ algorithm does not evaluate exactly `n_pop` points per epoch, implement
 Construct with `debug=True` and `optimize()` returns
 `(best_pos, best_score, history)` instead of the pair.
 
-### Restarting a stalled run
+### Unlocking a stalled run
 
-`GuidedRestart` repeats the exploration of the initialization once progress
+`StagnationExploration` repeats the exploration of the initialization once progress
 stops, using everything evaluated so far. Half of its candidates go inside the
 box of the best solutions and half outside it, and the best of them replace the
 worse half of the population. One `SolutionTracker` is shared by the
 initializer, the optimizer and the callback, so points that selection rejected
-still guide the restart.
+still guide the new ones.
 
 ```python
 import numpy as np
 import pyBlindOpt
-from pyBlindOpt.callback import GuidedRestart, ProgressTrigger
+from pyBlindOpt.callback import StagnationExploration, ProgressTrigger
 from pyBlindOpt.solutions import SolutionTracker
 
 bounds = np.array([[-5.12, 5.12]] * 10)
@@ -303,16 +303,33 @@ objective = pyBlindOpt.functions.rastrigin
 tracker = SolutionTracker(bounds, seed=1)
 population = pyBlindOpt.init.oblesa(
     objective, bounds, n_pop=30, seed=1, solutions=tracker)
-restart = GuidedRestart(
+explore = StagnationExploration(
     objective, bounds, solutions=tracker, seed=1,
     trigger=ProgressTrigger(window=40))       # about a fifth of the run
 
 best, score = pyBlindOpt.differential_evolution(
     objective, bounds, population=population, n_iter=200, seed=1,
-    solutions=tracker, callback=restart)
+    solutions=tracker, callback=explore)
 ```
 
-The restart returns the scores it measured, so nothing is evaluated twice, and
+`mode` selects what happens in a stall: `"exploration"` searches the full
+bounding box, `"exploitation"` the bounding box of the elites through `transform`,
+and `"both"` (default) splits the candidates by `exploit_fraction`. The trigger,
+the transform, how much is replaced and every ESS option are arguments too, so the
+callback can be tuned to each optimizer:
+
+```python
+from pyBlindOpt.transforms import IdentityTransform
+
+explore = StagnationExploration(
+    objective, bounds, solutions=tracker, seed=1,
+    trigger=ProgressTrigger(window=20, ratio=0.05),   # react earlier
+    mode="exploitation", transform=IdentityTransform(),
+    keep_fraction=0.8, accept="better",               # disturb the population less
+    fitness_weight=0.5, anchors=512)                  # ESS placement
+```
+
+The callback returns the scores it measured, so nothing is evaluated twice, and
 its evaluations are paid with epochs. An event costs tens of milliseconds with a
 few hundred tracked solutions and about a second with 8000; a smaller
 `SolutionTracker(max_size=...)` makes it cheaper.
@@ -353,6 +370,7 @@ population = pyBlindOpt.init.oblesa(
     scope="dual",            # local elite-box ESS -> global full-bounds ESS
     local_fraction=0.25,     # top 25% of n_pop anchors form the elite box
     envelope_pad=0.0,        # padding fraction around the elite box
+    transform=None,          # or any transforms.Transform, e.g. KumaraswamyTransform()
     force_weight=1.0,        # weight of the fitness terrain (ESS `fitness_weight`); 0 = novelty only
     p=1.0,                   # exponent of the toroidal L^p metric, at most 1
     selection="best",        # greedy over fitness blended with crowding
@@ -364,10 +382,31 @@ best, score = pyBlindOpt.differential_evolution(
     objective, bounds, population=population, n_pop=30, n_iter=200, seed=rng)
 ```
 
+`transform=` warps the elite box so that probes follow the elites; `StagnationExploration`
+takes the same argument. A new transform is a subclass of `Transform`, or of
+`MarginalTransform` when it maps each coordinate on its own:
+
+```python
+import numpy as np
+from pyBlindOpt.transforms import MarginalTransform
+
+class PowerTransform(MarginalTransform):
+    """t**a, with `a` mapping the weighted mean of the elites to 0.5."""
+
+    def _fit_unit(self, t, w):              # elites in (0, 1), weights by rank
+        self.a = np.log(0.5) / np.log(np.clip(w @ t, 0.15, 0.85))
+
+    def _forward(self, t):                  # CDF of each column
+        return t ** self.a
+
+    def _inverse(self, u):                  # its inverse
+        return u ** (1.0 / self.a)
+```
+
 Additional pure-NumPy samplers (`SobolSampler`, `MaximinLHSSampler`,
 `CVTSampler`), opposition initializers (`quasi_reflected_opposition_based`,
 `generalized_opposition_based`, `centroid_opposition_based`, `round_init`), and
-structured callbacks (`GuidedRestart`, `CallbackResult`, `ProgressTrigger`,
+structured callbacks (`StagnationExploration`, `CallbackResult`, `ProgressTrigger`,
 `PeriodicTrigger`, `ProbabilisticTrigger`, `StagnationTrigger`) are available in
 `pyBlindOpt.utils`, `pyBlindOpt.init`, and `pyBlindOpt.callback`.
 

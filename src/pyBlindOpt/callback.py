@@ -24,7 +24,7 @@ import numpy as np
 import pyBlindOpt.init as init
 import pyBlindOpt.utils as utils
 from pyBlindOpt.solutions import SolutionTracker
-from pyBlindOpt.transforms import KumaraswamyTransform
+from pyBlindOpt.transforms import KumaraswamyTransform, Transform
 
 #: Trigger callable deciding whether an action callback should fire at `epoch`.
 Trigger = collections.abc.Callable[[int, np.ndarray, np.ndarray], bool]
@@ -428,18 +428,23 @@ class ClampBounds:
         )
 
 
-class GuidedRestart:
+class StagnationExploration:
     """
-    Restarts the worst members of a stalled run at points guided by its history.
+    Explores again when a run stalls, guided by everything evaluated so far.
+
+    Only the worst members are replaced. The best ones stay, and the optimizer
+    continues with its state.
 
     It repeats the exploration step of the initialization with more
     information. When `trigger` fires, `n_batches` populations of candidates are
     placed among all the solutions evaluated so far, good and bad, and scored:
 
-    * **exploit**: a share `exploit_fraction` of each batch goes inside the
-      bounding box of the best solutions, through a `KumaraswamyTransform` that
-      follows how those solutions are distributed;
-    * **explore**: the rest goes to the search space outside that box.
+    * **exploitation** searches the bounding box of the best solutions (the elite
+      box), through a `transform` that follows how they are distributed;
+    * **exploration** searches the full bounding box of the problem. A point
+      that lands in the elite box is moved out of it, so the two never overlap.
+
+    `mode` selects one of them or both.
 
     The best candidates of each part, blended with crowding, replace all but the
     top `keep_fraction` of the population. Each part keeps its share, so the
@@ -449,12 +454,16 @@ class GuidedRestart:
     nothing is evaluated twice and the optimizer pays with its last epochs.
     Every objective call has exactly `n_pop` rows.
 
+    Every choice is an argument, so the callback can be tuned to each
+    optimizer. The defaults are the setting measured across optimizers, not the
+    best one for any of them.
+
     Example:
         >>> tracker = SolutionTracker(bounds)
         >>> population = init.oblesa(f, bounds, n_pop=30, solutions=tracker)
         >>> differential_evolution(
         ...     f, bounds, population=population, n_iter=200, solutions=tracker,
-        ...     callback=GuidedRestart(f, bounds, solutions=tracker))
+        ...     callback=StagnationExploration(f, bounds, solutions=tracker))
     """
 
     def __init__(
@@ -464,15 +473,25 @@ class GuidedRestart:
         *,
         solutions: SolutionTracker | None = None,
         trigger: Trigger | None = None,
+        mode: typing.Literal["both", "exploration", "exploitation"] = "both",
         keep_fraction: float = 0.5,
-        exploit_fraction: float = 0.5,
+        min_keep: int = 3,
+        exploit_fraction: float | None = None,
         elite_fraction: float = 0.1,
+        min_elites: int = 8,
+        transform: Transform | None = None,
         n_batches: int = 2,
         accept: typing.Literal["always", "better"] = "always",
         fitness_weight: float = 1.0,
+        selection: str = "best",
         diversity_weight: float = 0.25,
         k_cand: int = 64,
         p: float = 1.0,
+        search_mode: str = "auto",
+        radius: float | None = None,
+        radius_target: int | None = None,
+        anchors: int | None = None,
+        elite_ratio: float = 0.5,
         engine: collections.abc.Callable | None = None,
         max_evals: int | None = None,
         n_jobs: int = 1,
@@ -486,24 +505,43 @@ class GuidedRestart:
                 fills; pass the same object to both, and to the initializer.
                 ``None`` keeps a private one, which only sees the population
                 that survives each epoch.
-            trigger (Trigger | None): Decides when to restart. It is called with
+            trigger (Trigger | None): Decides when to explore. It is called with
                 the generation, which is the number of evaluations made by the
                 optimizer over `n_pop`, whatever an epoch costs. ``None`` uses
                 ``ProgressTrigger()``.
+            mode (str): ``'exploration'`` (full bounding box),
+                ``'exploitation'`` (elite bounding box) or ``'both'``.
             keep_fraction (float): Share of the population that is never
-                replaced, in $(0, 1)$; at least the best three.
-            exploit_fraction (float): Share of the candidates placed inside the
-                elite box, in $[0, 1]$.
+                replaced, in $(0, 1)$.
+            min_keep (int): Fewest members that are never replaced, at least 1.
+            exploit_fraction (float | None): Share of the candidates that
+                exploits when ``mode='both'``, in $[0, 1]$. ``None`` is 0.5. The
+                other modes do not accept it.
             elite_fraction (float): Share of the tracked solutions that defines
-                the elite box, in $(0, 1]$; at least eight.
+                the elite box, in $(0, 1]$.
+            min_elites (int): Fewest solutions that define it, at least 2.
+            transform (Transform | None): Any `transforms.Transform`; it is
+                refitted to the elites of every batch. ``None`` uses
+                ``KumaraswamyTransform()``, and `IdentityTransform` spreads the
+                candidates evenly. ``mode='exploration'`` does not accept it.
             n_batches (int): Populations of candidates scored per event.
             accept (str): Forwarded in `CallbackResult`: ``'always'`` or
                 ``'better'``.
             fitness_weight (float): Weight of the terrain in the placement.
-            diversity_weight (float): Weight of crowding when candidates are
-                selected, see `utils.select_indices`.
+            selection (str): How candidates are chosen: ``'best'``,
+                ``'probabilistic'`` or ``'maximin'``, see
+                `utils.select_population`.
+            diversity_weight (float): Weight of crowding in that choice.
             k_cand (int): Candidates per placement (`ess.esa` ``init_pool``).
             p (float): Exponent of the toroidal $L^p$ metric in $(0, 1]$.
+            search_mode (str): ESS neighbour mode: ``'auto'``, ``'k_nn'`` or
+                ``'radius'``.
+            radius (float | None): Normalized ESS interaction radius in
+                $(0, 1]$, or ``None`` to derive it.
+            radius_target (int | None): Neighbours a derived radius should hold.
+            anchors (int | None): Most solutions handed to ESS per placement.
+                ``None`` uses all of them.
+            elite_ratio (float): Share of `anchors` given to the best solutions.
             engine (Callable | None): Placement engine with the contract of
                 `init.oblesa`. ``None`` is Empty Space Search;
                 `init.uniform_engine` is the matching null.
@@ -514,10 +552,26 @@ class GuidedRestart:
         """
         if not 0.0 < keep_fraction < 1.0:
             raise ValueError(f"keep_fraction must be in (0, 1), got {keep_fraction}")
+        shares = {"both": 0.5, "exploration": 0.0, "exploitation": 1.0}
+        if mode not in shares:
+            raise ValueError(f"mode must be one of {tuple(shares)}, got {mode!r}")
+        if exploit_fraction is None:
+            exploit_fraction = shares[mode]
+        elif mode != "both":
+            raise ValueError(f"exploit_fraction needs mode='both', got mode={mode!r}")
+        if transform is not None and mode == "exploration":
+            raise ValueError("transform works on the elite box, which mode='exploration' does not search")
         if not 0.0 <= exploit_fraction <= 1.0:
             raise ValueError(f"exploit_fraction must be in [0, 1], got {exploit_fraction}")
         if not 0.0 < elite_fraction <= 1.0:
             raise ValueError(f"elite_fraction must be in (0, 1], got {elite_fraction}")
+        if min_keep < 1:
+            raise ValueError(f"min_keep must be at least 1, got {min_keep}")
+        if min_elites < 2:
+            raise ValueError(f"min_elites must be at least 2, got {min_elites}")
+        if selection not in ("best", "prob", "probabilistic", "maximin"):
+            raise ValueError(
+                f"selection must be 'best', 'probabilistic' or 'maximin', got {selection!r}")
         if n_batches < 1:
             raise ValueError(f"n_batches must be at least 1, got {n_batches}")
         if accept not in ("always", "better"):
@@ -534,19 +588,33 @@ class GuidedRestart:
         self._private = solutions is None
         self.solutions = SolutionTracker(arr, seed=self.rng) if solutions is None else solutions
         self.trigger: Trigger = ProgressTrigger() if trigger is None else trigger
+        self.mode = mode
         self.keep_fraction = float(keep_fraction)
+        self.min_keep = int(min_keep)
+        self.min_elites = int(min_elites)
+        self.selection = selection
         self.exploit_fraction = float(exploit_fraction)
         self.elite_fraction = float(elite_fraction)
         self.n_batches = int(n_batches)
         self.accept: typing.Literal["always", "better"] = accept
         self.diversity_weight = float(diversity_weight)
         self.engine = init._ess_engine if engine is None else engine
-        self._engine_options = {"fitness_weight": fitness_weight, "k_cand": k_cand, "p": p}
+        #: Passed to the engine at every placement.
+        self.engine_options: dict[str, typing.Any] = {
+            "fitness_weight": fitness_weight,
+            "k_cand": k_cand,
+            "p": p,
+            "search_mode": search_mode,
+            "radius": radius,
+            "radius_target": radius_target,
+            "anchors": anchors,
+            "elite_ratio": elite_ratio,
+        }
         self.max_evals = max_evals
         self.n_jobs = n_jobs
-        self.transform = KumaraswamyTransform()
+        self.transform = KumaraswamyTransform() if transform is None else transform
 
-        #: Restarts so far, and the objective evaluations they spent.
+        #: Explorations so far, and the objective evaluations they spent.
         self.events = 0
         self.n_evals = 0
         self._n_pop: int | None = None
@@ -567,15 +635,14 @@ class GuidedRestart:
 
     def _place(self, points: np.ndarray, scores: np.ndarray, box: np.ndarray, n: int) -> np.ndarray:
         """Asks the engine for `n` points in `box`, given what is already there."""
-        return self.engine(points, box, n=n, seed=self.rng, scores=scores, **self._engine_options)
+        return self.engine(points, box, n=n, seed=self.rng, scores=scores, **self.engine_options)
 
     def _inside(self, elites: np.ndarray, n: int) -> np.ndarray:
         """`n` points in the bounding box of the solutions at `elites`."""
-        x, f = self.solutions.positions, self.solutions.scores
-        tf = self.transform.fit(x[elites], self.bounds)
-        rows = np.flatnonzero(np.all((x >= tf.box[:, 0]) & (x <= tf.box[:, 1]), axis=1))
-        placed = self._place(tf.encode(x[rows]), f[rows], tf.latent_box, n)
-        return utils.check_bounds(tf.decode(placed), self.bounds)
+        return init._probe_region(
+            self.transform, self.solutions.positions, self.solutions.scores, elites, self.bounds,
+            lambda points, scores, box: self._place(points, scores, box, n),
+        )
 
     def _outside(self, elites: np.ndarray, n: int) -> np.ndarray:
         """`n` points in the search space outside the box of the solutions at `elites`."""
@@ -602,7 +669,7 @@ class GuidedRestart:
         for _ in range(self.n_batches):
             # Later batches are placed knowing the scores of the earlier ones.
             f = self.solutions.scores
-            k = min(f.size, max(8, round(self.elite_fraction * f.size)))
+            k = min(f.size, max(self.min_elites, round(self.elite_fraction * f.size)))
             elites = np.argsort(np.where(np.isfinite(f), f, np.inf), kind="stable")[:k]
             points = np.vstack([place(elites, n) for place, n in parts])
             scores = utils.compute_objective(points, self.objective, self.n_jobs)
@@ -621,7 +688,7 @@ class GuidedRestart:
         self, epoch: int, fitness: np.ndarray, population: np.ndarray
     ) -> CallbackResult | None:
         """
-        Restarts the worst members when `trigger` fires.
+        Replaces the worst members when `trigger` fires.
 
         Returns:
             CallbackResult | None: The scored edit at an event, else ``None``.
@@ -632,7 +699,7 @@ class GuidedRestart:
             self.solutions.add(population, fitness)
         fire = self.trigger(self._generation(n_pop), fitness, population)
         cost = self.n_batches * n_pop
-        n_keep = max(3, min(n_pop - 1, round(self.keep_fraction * n_pop)))
+        n_keep = max(self.min_keep, min(n_pop - 1, round(self.keep_fraction * n_pop)))
         if (
             not fire
             or n_keep >= n_pop
@@ -651,7 +718,7 @@ class GuidedRestart:
         points, scores = [], []
         for (x, f), n_take in zip(pools, takes, strict=True):
             best = utils.select_indices(
-                x, f, n_take, diversity_weight=self.diversity_weight, rng=self.rng
+                x, f, n_take, self.selection, diversity_weight=self.diversity_weight, rng=self.rng
             )
             points.append(x[best])
             scores.append(f[best])
@@ -665,12 +732,16 @@ class GuidedRestart:
         )
 
 
+#: Name of `StagnationExploration` in 0.8.0; removed in 0.9.0.
+GuidedRestart = StagnationExploration
+
+
 class EmptySpaceMutation:
     """
     Replaces the worst members by points that ESS places in unexplored space.
 
     .. deprecated:: 0.8.0
-        Use `GuidedRestart`. At an equal evaluation budget this callback does
+        Use `StagnationExploration`. At an equal evaluation budget this callback does
         not improve on the same optimizer without it, because it only knows the
         survivors of each epoch. It will be removed in 0.9.0.
 
@@ -764,7 +835,7 @@ class EmptySpaceMutation:
                 `log_dims` dimension is not strictly positive.
         """
         warnings.warn(
-            "EmptySpaceMutation is deprecated and will be removed in 0.9.0; use GuidedRestart",
+            "EmptySpaceMutation is deprecated and will be removed in 0.9.0; use StagnationExploration",
             DeprecationWarning,
             stacklevel=2,
         )

@@ -1,12 +1,20 @@
 """
-Elite-box transform: an invertible map between the elite bounding box and the
-unit box.
+Elite-box transforms: invertible maps between the region of the best solutions
+and a latent box.
 
-Points spread evenly over the unit box decode to points that are denser where
-the elites are denser. A guided restart uses it to search inside the region of
-the best solutions without collapsing onto them.
+A transform is fitted to the elites. Points spread evenly over its latent box
+decode to points that follow the elites, so `init.oblesa` and
+`callback.StagnationExploration` use one to search inside the elite region without
+collapsing onto it. Both accept any `Transform` instance.
+
+To write one, subclass
+
+* `MarginalTransform` for one monotone map per coordinate: three short methods
+  that only see unit coordinates;
+* `Transform` for any other bijection, such as a rotation.
 """
 
+import abc
 import typing
 
 import numpy as np
@@ -32,6 +40,117 @@ def _weighted_quartiles(t: np.ndarray, w: np.ndarray) -> np.ndarray:
     )
 
 
+class Transform(abc.ABC):
+    """
+    Bijection between the elite region and a latent box, fitted to the elites.
+
+    A subclass implements `_fit`, `encode` and `decode`, and overrides
+    `contains` when its region is not the elite bounding box.
+    """
+
+    #: Search space bounds given to `fit`, shape $(D, 2)$.
+    bounds: np.ndarray
+    #: Mask of the dimensions whose bounds differ, shape $(D,)$.
+    free: np.ndarray
+    #: Bounding box of the elites in the search space, shape $(D, 2)$.
+    box: np.ndarray
+    #: Region to sample before calling `decode`, shape $(D, 2)$; set by `_fit`.
+    #: Zero width along fixed dimensions.
+    latent_box: np.ndarray
+
+    def fit(self, elites: np.ndarray, bounds: np.ndarray) -> typing.Self:
+        """
+        Fits the map and returns `self`. Fitting again replaces the last fit.
+
+        Args:
+            elites (np.ndarray): Best solutions, ordered from best to worst,
+                shape $(k, D)$.
+            bounds (np.ndarray): Search space bounds, shape $(D, 2)$.
+        """
+        self.bounds = bounds
+        width = bounds[:, 1] - bounds[:, 0]
+        self.free = width > 0.0
+        lo, hi = np.min(elites, axis=0), np.max(elites, axis=0)
+        # Elites that agree on a coordinate say nothing about its scale.
+        flat = (hi - lo) <= 1e-12 * width
+        self.box = np.where(flat[:, None], bounds, np.column_stack((lo, hi)))
+        self._fit(elites)
+        return self
+
+    @abc.abstractmethod
+    def _fit(self, elites: np.ndarray) -> None:
+        """Estimates the parameters and sets `latent_box`."""
+
+    @abc.abstractmethod
+    def encode(self, x: np.ndarray) -> np.ndarray:
+        """Maps points of the elite region to the latent box."""
+
+    @abc.abstractmethod
+    def decode(self, u: np.ndarray) -> np.ndarray:
+        """Maps points of the latent box to the search space (inverse of `encode`)."""
+
+    def contains(self, x: np.ndarray) -> np.ndarray:
+        """Mask of the rows of `x` that lie in the elite region."""
+        return np.all((x >= self.box[:, 0]) & (x <= self.box[:, 1]), axis=1)
+
+
+class MarginalTransform(Transform):
+    """
+    One monotone map of $[0, 1]$ per coordinate, inside the elite box.
+
+    A subclass only sees unit coordinates: `_fit_unit` receives the elites as
+    positions inside their box, `_forward` is a CDF per column and `_inverse` its
+    quantile function. Scaling, clipping and fixed dimensions are handled here.
+    """
+
+    def _fit(self, elites: np.ndarray) -> None:
+        width = self.bounds[:, 1] - self.bounds[:, 0]
+        self._lo = self.box[:, 0]
+        span = np.maximum(self.box[:, 1] - self._lo, 1e-6 * width)
+        self._span = np.where(self.free, span, 1.0)
+        self.latent_box = np.column_stack((np.zeros(width.size), self.free.astype(float)))
+        t = np.clip((elites - self._lo) / self._span, _EPS, 1.0 - _EPS)
+        self._fit_unit(t, _rank_weights(elites.shape[0]))
+
+    @abc.abstractmethod
+    def _fit_unit(self, t: np.ndarray, w: np.ndarray) -> None:
+        """
+        Estimates the parameters of every column.
+
+        Args:
+            t (np.ndarray): Elites inside their box, in $(0, 1)$, shape $(k, D)$.
+            w (np.ndarray): Weight of each elite by rank, sums to 1, shape $(k,)$.
+        """
+
+    @abc.abstractmethod
+    def _forward(self, t: np.ndarray) -> np.ndarray:
+        """Increasing map of $[0, 1]$ onto itself, per column."""
+
+    @abc.abstractmethod
+    def _inverse(self, u: np.ndarray) -> np.ndarray:
+        """Inverse of `_forward`."""
+
+    def encode(self, x: np.ndarray) -> np.ndarray:
+        return self._forward(np.clip((x - self._lo) / self._span, 0.0, 1.0))
+
+    def decode(self, u: np.ndarray) -> np.ndarray:
+        t = self._inverse(np.clip(u, 0.0, 1.0))
+        return np.where(self.free, self._lo + t * self._span, self._lo)
+
+
+class IdentityTransform(MarginalTransform):
+    """No warp: points spread evenly over the elite box."""
+
+    def _fit_unit(self, t: np.ndarray, w: np.ndarray) -> None:
+        del t, w
+
+    def _forward(self, t: np.ndarray) -> np.ndarray:
+        return t
+
+    def _inverse(self, u: np.ndarray) -> np.ndarray:
+        return u
+
+
 def _solve_a(t_l: np.ndarray, t_h: np.ndarray) -> np.ndarray:
     """Bisects `a` in $[0.35, 4]$ so that both outer quartiles share one `b`."""
     ratio = _LOG_Q25 / _LOG_Q75
@@ -45,9 +164,9 @@ def _solve_a(t_l: np.ndarray, t_h: np.ndarray) -> np.ndarray:
     return 0.5 * (a_lo + a_hi)
 
 
-class KumaraswamyTransform:
+class KumaraswamyTransform(MarginalTransform):
     """
-    One Kumaraswamy CDF per coordinate, fitted to the elites inside their box.
+    One Kumaraswamy CDF per coordinate.
 
     $$ F(t) = 1 - (1 - t^a)^b $$
 
@@ -55,8 +174,6 @@ class KumaraswamyTransform:
     that fit is unreliable, so it is shrunk in log space towards the
     one-parameter power warp $t^a$ that maps the weighted mean to 0.5: fully at
     an effective elite count of 2, and not at all from `k_full` on.
-
-    Fixed dimensions (equal bounds) keep their value.
     """
 
     def __init__(self, k_full: float = 14.0) -> None:
@@ -68,33 +185,6 @@ class KumaraswamyTransform:
         if k_full <= 2.0:
             raise ValueError(f"k_full must be > 2, got {k_full}")
         self.k_full = float(k_full)
-
-    def fit(self, elites: np.ndarray, bounds: np.ndarray) -> typing.Self:
-        """
-        Fits the map and returns `self`.
-
-        Args:
-            elites (np.ndarray): Best solutions, ordered from best to worst,
-                shape $(k, D)$.
-            bounds (np.ndarray): Search space bounds, shape $(D, 2)$.
-        """
-        width = bounds[:, 1] - bounds[:, 0]
-        self.free = width > 0.0
-        lo, hi = np.min(elites, axis=0), np.max(elites, axis=0)
-        # Elites that agree on a coordinate say nothing about its scale.
-        flat = (hi - lo) <= 1e-12 * width
-        #: Elite bounding box in the search space, shape $(D, 2)$.
-        self.box = np.where(flat[:, None], bounds, np.column_stack((lo, hi)))
-        #: Region to sample before calling `decode`: the unit box, with zero
-        #: width along fixed dimensions.
-        self.latent_box = np.column_stack((np.zeros(width.size), self.free.astype(float)))
-        self._lo = self.box[:, 0]
-        span = np.maximum(self.box[:, 1] - self._lo, 1e-6 * width)
-        self._span = np.where(self.free, span, 1.0)
-
-        t = np.clip((elites - self._lo) / self._span, _EPS, 1.0 - _EPS)
-        self._fit_unit(t, _rank_weights(elites.shape[0]))
-        return self
 
     def _fit_unit(self, t: np.ndarray, w: np.ndarray) -> None:
         t_l, t_m, t_h = _weighted_quartiles(t, w)
@@ -114,13 +204,8 @@ class KumaraswamyTransform:
         self.a = np.exp(trust * np.log(a) + (1.0 - trust) * np.log(power))
         self.b = np.exp(trust * np.log(b))
 
-    def encode(self, x: np.ndarray) -> np.ndarray:
-        """Maps search-space points to the unit box."""
-        t = np.clip((x - self._lo) / self._span, 0.0, 1.0)
+    def _forward(self, t: np.ndarray) -> np.ndarray:
         return 1.0 - np.power(1.0 - np.power(t, self.a), self.b)
 
-    def decode(self, u: np.ndarray) -> np.ndarray:
-        """Maps points of the unit box to the search space (inverse of `encode`)."""
-        u = np.clip(u, 0.0, 1.0)
-        t = np.power(1.0 - np.power(1.0 - u, 1.0 / self.b), 1.0 / self.a)
-        return np.where(self.free, self._lo + t * self._span, self._lo)
+    def _inverse(self, u: np.ndarray) -> np.ndarray:
+        return np.power(1.0 - np.power(1.0 - u, 1.0 / self.b), 1.0 / self.a)

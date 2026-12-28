@@ -11,6 +11,27 @@ number carries breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- `transforms.Transform`, the abstract base class of elite-box transforms, and
+  `transforms.MarginalTransform`, its base for one monotone map per coordinate.
+  Subclass either to add a transform. `KumaraswamyTransform` is now one of them,
+  and `IdentityTransform` is the one without a warp.
+- `transform=` on `init.oblesa` (local stage, off by default) and on
+  `callback.StagnationExploration` (Kumaraswamy by default). Both take any
+  `Transform` instance.
+- `mode=` on `callback.StagnationExploration`: `'exploration'` (full bounding
+  box), `'exploitation'` (elite bounding box) or `'both'` (default).
+- More of `callback.StagnationExploration` can be tuned per optimizer: `min_keep`,
+  `min_elites`, `selection`, and the ESS options `search_mode`, `radius`,
+  `radius_target`, `anchors` and `elite_ratio`, named as in `init.oblesa`.
+
+### Changed
+
+- `callback.GuidedRestart` is now `callback.StagnationExploration`: it replaces
+  only the worst members, so it is not a restart. The old name still works and
+  will be removed in 0.9.0.
+
 ## [0.8.0] - 2026-12-28
 
 A callback now reports what it did, and the optimizer decides what that costs.

@@ -16,6 +16,7 @@ import numpy as np
 
 import pyBlindOpt.utils as utils
 from pyBlindOpt.solutions import SolutionTracker
+from pyBlindOpt.transforms import Transform
 
 logger = logging.getLogger(__name__)
 
@@ -533,6 +534,38 @@ def _local_box(
     return box, idx
 
 
+def _probe_region(
+    transform: Transform,
+    points: np.ndarray,
+    scores: np.ndarray,
+    elites: np.ndarray,
+    bounds: np.ndarray,
+    place: collections.abc.Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray],
+) -> np.ndarray:
+    """
+    Places new points in the elite region, through `transform`.
+
+    Args:
+        transform (Transform): Refitted here.
+        points (np.ndarray): Evaluated solutions, shape (M, D).
+        scores (np.ndarray): Their objective values.
+        elites (np.ndarray): Indices of the elites, from best to worst.
+        bounds (np.ndarray): Search space bounds, shape (D, 2).
+        place (Callable): `(points, scores, box)` to new points in that box.
+
+    Returns:
+        np.ndarray: The new points in the search space, inside `bounds`.
+    """
+    transform.fit(points[elites], bounds)
+    inside = np.flatnonzero(transform.contains(points))
+    if inside.size < 2:
+        inside = elites
+    box = transform.latent_box
+    # Rounding can put an elite that defines the latent box just outside it.
+    anchors = utils.check_bounds(transform.encode(points[inside]), box)
+    return utils.check_bounds(transform.decode(place(anchors, scores[inside], box)), bounds)
+
+
 def oblesa_pool_size(
     n_pop: int,
     *,
@@ -601,6 +634,7 @@ def oblesa(
     scope: str = "dual",
     local_fraction: float = 0.25,
     envelope_pad: float = 0.0,
+    transform: Transform | None = None,
     solutions: SolutionTracker | None = None,
 ) -> np.ndarray:
     """
@@ -657,6 +691,12 @@ def oblesa(
             this an ablation rather than a comparison of two methods.
         seed (int | Generator | None): Random seed or Generator instance.
         n_jobs (int): Number of parallel jobs for objective evaluation.
+        transform (Transform | None): Any `transforms.Transform`, such as
+            `KumaraswamyTransform()`. It is refitted to the elites of every
+            local stage, and the probes are placed in its latent box, so they
+            follow the elites.
+            ``None`` places them evenly in the elite box. Needs a `scope` with a
+            local stage and ``envelope_pad=0``.
         solutions (SolutionTracker | None): Receives every evaluated point, the
             ones that selection discards included.
         n_ess (int | None): Size of the empty-space block. Defaults to `n_pop`.
@@ -798,6 +838,11 @@ def oblesa(
         )
     if envelope_pad < 0.0:
         raise ValueError(f"envelope_pad must be >= 0, got {envelope_pad}")
+    if transform is not None and (scope == "global" or envelope_pad > 0.0):
+        raise ValueError(
+            "transform works on the unpadded elite box: it needs scope='local' "
+            "or 'dual', and envelope_pad=0"
+        )
     probe = _ess_engine if engine is None else engine
     bounds_arr = np.asarray(bounds, dtype=float)
 
@@ -852,6 +897,12 @@ def oblesa(
         if name in accepts:
             eng_kw[name] = value
 
+    def place(points: np.ndarray, point_scores: np.ndarray, box: np.ndarray) -> np.ndarray:
+        # Measured, never inferred. Earlier-stage probes enter the next field
+        # fit carrying their real evaluated scores.
+        guide = {"scores": point_scores} if "scores" in accepts else {}
+        return probe(points, box, n=n_ess, seed=rng, **guide, **eng_kw)
+
     # The pool *is* the anchor set: every stage probes against everything
     # placed so far (or within the elite bounding box for `local`) and hands
     # back points that are immediately evaluated and appended.
@@ -861,22 +912,17 @@ def oblesa(
     n_elites = max(2, round(local_fraction * n_pop))
     for _ in range(rounds if n_ess > 0 else 0):
         for stage in stages:
-            if stage == "local":
+            if stage == "local" and transform is not None:
+                elites = np.argsort(scores, kind="stable")[:n_elites]
+                emp_pop = _probe_region(
+                    transform, population, scores, elites, bounds_arr, place)
+            elif stage == "local":
                 step_box, step_idx = _local_box(
                     population, scores, bounds_arr, n_elites, envelope_pad
                 )
-                step_pop = population[step_idx]
-                step_scores = scores[step_idx]
+                emp_pop = place(population[step_idx], scores[step_idx], step_box)
             else:
-                step_box = bounds_arr
-                step_pop = population
-                step_scores = scores
-
-            if "scores" in accepts:
-                # Measured, never inferred. Earlier-stage probes enter the next
-                # field fit carrying their real evaluated scores.
-                eng_kw["scores"] = step_scores
-            emp_pop = probe(step_pop, step_box, n=n_ess, seed=rng, **eng_kw)
+                emp_pop = place(population, scores, bounds_arr)
 
             emp_scores = _score(emp_pop, objective, n_pop, n_jobs, solutions)
 
