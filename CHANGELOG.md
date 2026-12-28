@@ -11,6 +11,11 @@ number carries breaking changes.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-28
+
+Elite-box transforms are extensible, and the stagnation callback can be tuned to
+each optimizer. Runs with default settings return the same results as in 0.8.0.
+
 ### Added
 
 - `transforms.Transform`, the abstract base class of elite-box transforms, and
@@ -269,7 +274,8 @@ measurement taken through it.
 - **The guided engine carried a toroidal metric into its fitness surrogate**,
   asserting the objective is periodic. Removed with the engine.
 
-[Unreleased]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.6.0...v0.7.0
