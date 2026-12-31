@@ -1259,6 +1259,11 @@ def select_indices(
                     f"Random selection failed ({e}), fallback to best selection"
                 )
                 idx = np.argpartition(blended, n_pop)[:n_pop]
+            # The draw can miss the best point, and with it the evaluations that
+            # found it: it then takes the place of the worst one drawn.
+            best = np.argsort(scores, kind="stable")[0]
+            if best not in idx:
+                idx[np.argsort(scores[idx], kind="stable")[-1]] = best
 
     return idx[np.argsort(scores[idx], kind="stable")]
 
@@ -1291,7 +1296,8 @@ def select_population(
               ``diversity_weight > 0``). Deterministic, maximum pressure.
             * ``'probabilistic'`` -- roulette wheel over that same blended
               score. Deterministic pressure is traded for a chance that a
-              mid-ranked candidate survives. ``'random'`` is accepted as a
+              mid-ranked candidate survives, but the best one always stays.
+              ``'random'`` is accepted as a
               legacy alias and means exactly this; it does *not* mean uniform
               sampling.
             * ``'maximin'`` -- sequential maximin over the fittest

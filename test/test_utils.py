@@ -13,6 +13,19 @@ import pyBlindOpt.utils as utils
 
 
 class TestUtils(unittest.TestCase):
+    def test_prob_selection_always_keeps_the_best(self):
+        """The roulette may miss any point except the best one, and stays a draw."""
+        missed_second = 0
+        for seed in range(200):
+            rng = np.random.default_rng(seed)
+            x = rng.uniform(-5.0, 5.0, size=(120, 4))
+            f = np.sum(x**2, axis=1)
+            idx = utils.select_indices(x, f, 30, "prob", 0.25, rng)
+            self.assertEqual((idx[0], np.unique(idx).size), (np.argmin(f), 30))
+            self.assertTrue(np.all(np.diff(f[idx]) >= 0.0))
+            missed_second += int(np.argsort(f)[1] not in idx)
+        self.assertGreater(missed_second, 50)
+
     def setUp(self):
         # Shared RNG for reproducible tests
         self.rng = np.random.default_rng(42)

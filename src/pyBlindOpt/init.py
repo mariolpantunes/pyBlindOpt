@@ -677,7 +677,8 @@ def oblesa(
         n_pop (int): Number of individuals to select for the final population,
             and the size of every objective call this function makes.
         selection (str): Selection strategy: 'best' (greedy), 'prob' (roulette
-            over the blended score -- *not* uniform sampling) or 'maximin'
+            over the blended score -- *not* uniform sampling -- that always
+            keeps the best point) or 'maximin'
             (sequential maximin over the fittest candidates). See
             :func:`pyBlindOpt.utils.select_indices`.
         opp (str): Opposition applied to the base sample: ``'none'``, ``'standard'``,
@@ -785,8 +786,8 @@ def oblesa(
         diversity_weight (float): Trade-off between fitness (0.0) and spatial
             diversity (1.0) using crowding distance. The default is an interior
             optimum, not a corner: 26.7 at 0.0, 29.4 at 0.25, 24.0 at 0.5. It
-            exists only under `selection='best'` -- the other rules already
-            spend their own randomness on spread.
+            was measured under `selection='best'`; `'prob'` draws by the same
+            blend, and `'maximin'` uses it as the size of its shortlist.
         scope (str): Empty-space scope per round: `'dual'` (local elite-box ESS
             first to place evaluated anchors inside the elite basin, then global
             full-bounds ESS for exploration), `'local'` (elite-box only), or

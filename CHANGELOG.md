@@ -11,6 +11,11 @@ number carries breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `selection="prob"` always keeps the best point. The draw could miss it: with
+  30 members out of 120 candidates it did in more than half of the cases.
+
 ## [0.8.2] - 2026-12-31
 
 ### Fixed
