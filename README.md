@@ -150,7 +150,7 @@ dependencies = ["pyBlindOpt @ git+https://github.com/mariolpantunes/pyBlindOpt@m
 Alternatively, you can install a specific version from PyPI:
 
 ```bash
-pyBlindOpt>=0.8.2
+pyBlindOpt>=0.8.3
 ```
 
 ## Examples
