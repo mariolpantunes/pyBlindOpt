@@ -11,6 +11,12 @@ number carries breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `utils.HLCSampler` and `utils.CVTSampler` return C-ordered arrays, like every
+  other sampler. Reading a `SolutionTracker` that held only their points raised
+  `ValueError`.
+
 ## [0.8.1] - 2026-12-28
 
 Elite-box transforms are extensible, and the stagnation callback can be tuned to

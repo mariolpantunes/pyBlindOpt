@@ -204,8 +204,9 @@ class HLCSampler(Sampler):
             self.rng.shuffle(points)
             samples[d] = points
 
-        # Transpose to (N, D) and scale
-        return self._scale_to_bounds(samples.T, bounds)
+        # Transpose to (N, D) and scale. A transpose is Fortran-ordered, and every
+        # population is C-ordered (one solution per contiguous row).
+        return self._scale_to_bounds(np.ascontiguousarray(samples.T), bounds)
 
 
 def _factorize(n: int) -> set:

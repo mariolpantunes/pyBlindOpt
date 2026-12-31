@@ -589,6 +589,18 @@ class TestUtils(unittest.TestCase):
         with self.assertRaises(ValueError):
             utils.CVTSampler(self.rng, n_samples=0)
 
+    def test_every_sampler_returns_c_ordered_points(self):
+        samplers = utils.Sampler.__subclasses__()
+        self.assertIn(utils.CVTSampler, samplers)
+        bounds = np.array([[-5.0, 5.0]] * 4)
+        for cls in samplers:
+            if cls.__module__ != utils.__name__:
+                continue
+            with self.subTest(sampler=cls.__name__):
+                points = cls(np.random.default_rng(0)).sample(10, bounds)
+                self.assertEqual(points.shape, (10, 4))
+                self.assertTrue(points.flags.c_contiguous)
+
 
 if __name__ == "__main__":
     unittest.main()

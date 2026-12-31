@@ -24,6 +24,14 @@ class _Recorder:
 
 
 class TestSolutionTracker(unittest.TestCase):
+    def test_reads_back_the_points_of_a_transposing_sampler(self):
+        for cls in (utils.HLCSampler, utils.CVTSampler):
+            with self.subTest(sampler=cls.__name__):
+                x = cls(np.random.default_rng(0)).sample(10, BOUNDS)
+                tracker = SolutionTracker(BOUNDS)
+                tracker.add(x, sphere(x))
+                np.testing.assert_array_equal(tracker.positions, x)
+
     def test_empty(self):
         tracker = SolutionTracker(BOUNDS)
         tracker.add(np.empty((0, 3)), np.empty(0))
