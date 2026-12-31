@@ -11,6 +11,8 @@ number carries breaking changes.
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-31
+
 ### Fixed
 
 - `utils.HLCSampler` and `utils.CVTSampler` return C-ordered arrays, like every
@@ -280,7 +282,8 @@ measurement taken through it.
 - **The guided engine carried a toroidal metric into its fitness surrogate**,
   asserting the objective is periodic. Removed with the engine.
 
-[Unreleased]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/mariolpantunes/pyBlindOpt/compare/v0.7.0...v0.7.1
